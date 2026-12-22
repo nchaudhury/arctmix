@@ -19,6 +19,7 @@ use windows::Win32::{
     Devices::HumanInterfaceDevice::GUID_DEVINTERFACE_HID,
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
+    Media::Audio::eRender,
     System::{Com::*, LibraryLoader::GetModuleHandleW, Power::*, Threading::*},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -32,6 +33,7 @@ const WM_MOUSELEAVE: u32 = 0x02a3; // lives in a module we need nothing else fro
 const TICK: usize = 1;
 const METERS: usize = 2;
 const SETTLE: usize = 3;
+const DEVICES: usize = 4;
 const TITLE: windows::core::PCWSTR = w!("Arctis");
 
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
@@ -218,6 +220,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = KillTimer(Some(hwnd), SETTLE);
                 with(|u| u.app.reset());
             }
+            WM_TIMER if wp.0 == DEVICES => {
+                let _ = KillTimer(Some(hwnd), DEVICES);
+                with(|u| u.app.devices_changed(route::devices(eRender).unwrap_or_default()));
+            }
             WM_POWERBROADCAST => {
                 if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC {
                     SetTimer(Some(hwnd), SETTLE, 1500, None);
@@ -226,7 +232,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_DEVICECHANGE => {
                 if wp.0 as u32 == DBT_DEVICEARRIVAL || wp.0 as u32 == DBT_DEVICEREMOVECOMPLETE {
-                    SetTimer(Some(hwnd), SETTLE, 1500, None);
+                    SetTimer(Some(hwnd), DEVICES, 1500, None);
                 }
                 return LRESULT(1);
             }
