@@ -12,6 +12,8 @@ use windows::Win32::{
 use windows::core::{BOOL, HSTRING, Interface, Result, w};
 use windows_numerics::Vector2;
 
+use std::time::{Duration, Instant};
+
 pub const SIZE: (f32, f32) = (1000.0, 664.0);
 
 // neutral graphite, one amber accent, and pure black only for the status screen
@@ -110,6 +112,8 @@ struct Field {
     get: fn(&State) -> u8,
     set: fn(u8) -> Set,
 }
+/// How long a pick is shown while the device says nothing new about it.
+const HOLD: Duration = Duration::from_secs(3);
 const TIMES: &[&str] = &["Never", "1", "5", "10", "15", "30", "60"];
 /// An empty option list means a 1..=10 slider.
 const FIELDS: [Field; 14] = [
@@ -156,8 +160,8 @@ pub struct Ui {
     /// Wheel movement not yet worth a step.
     roll: f32,
     focus: Option<Act>,
-    /// Headset values the user just picked, shown until the device confirms them.
-    picked: [Option<(u8, std::time::Instant)>; FIELDS.len()],
+    /// Headset values the user just picked, with the time and the device's value then.
+    picked: [Option<(u8, Instant, u8)>; FIELDS.len()],
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
@@ -781,11 +785,23 @@ impl Ui {
 
     fn field(&self, i: usize) -> u8 {
         let real = (FIELDS[i].get)(&self.app.head);
-        self.picked[i].filter(|p| p.1.elapsed().as_secs() < 3).map_or(real, |p| p.0)
+        // anything new from the device wins, for example its own button
+        self.picked[i].filter(|p| p.1.elapsed() < HOLD && p.2 == real).map_or(real, |p| p.0)
+    }
+
+    /// True when a pick runs out: one the device ignored must leave the screen without waiting for the mouse.
+    pub fn expired(&mut self) -> bool {
+        let mut any = false;
+        for p in &mut self.picked {
+            any |= p.take_if(|p| p.1.elapsed() >= HOLD).is_some();
+        }
+        any
     }
 
     fn headset(&mut self, g: &Gfx) {
-        let top = if self.notice(g, 592.0) || !self.app.head.present { 0.0 } else { 1.0 };
+        let noticed = self.notice(g, 592.0);
+        // the settings go over USB, so they work without a second output or the headset's sound device
+        let live = self.app.head.present && !self.app.gg;
         for (i, f) in FIELDS.iter().enumerate() {
             let (x, row) = (24.0 + (i / 7) as f32 * 484.0, (i % 7) as f32);
             if row == 0.0 {
@@ -794,8 +810,8 @@ impl Ui {
             }
             let y = 136.0 + row * 62.0;
             let v = self.field(i);
-            g.left(f.label, &g.body, rect(x + 20.0, y, 160.0, 36.0), if top == 0.0 { MUTED } else { SECOND });
-            if top == 0.0 {
+            g.left(f.label, &g.body, rect(x + 20.0, y, 160.0, 36.0), if live { SECOND } else { MUTED });
+            if !live {
                 g.right("\u{2013}", &g.mono, rect(x + 180.0, y, 268.0, 36.0), MUTED);
                 continue;
             }
@@ -806,7 +822,7 @@ impl Ui {
                 self.segments(g, rect(x + 180.0, y, 268.0, 36.0), f.options, v as usize, |n| Act::Field(i, n as u8));
             }
         }
-        if top == 1.0 {
+        if live && !noticed {
             g.left("Changes apply at once and are saved on the headset", &g.small, rect(24.0, 592.0, 600.0, 32.0), MUTED);
         }
     }
@@ -920,7 +936,7 @@ impl Ui {
         if self.app.gg || self.field(i) == v {
             return;
         }
-        self.picked[i] = Some((v, std::time::Instant::now()));
+        self.picked[i] = Some((v, Instant::now(), (FIELDS[i].get)(&self.app.head)));
         if let Some(h) = &self.app.headset {
             h.set((FIELDS[i].set)(v));
         }
@@ -1474,6 +1490,32 @@ mod tests {
         ui.key(0x26, false);
         let now = ui.app.cfg.eq[0].bands;
         assert!(now[0].gain > before[0].gain && now[4].gain == before[4].gain);
+    }
+
+    #[test]
+    fn a_pick_gives_way_to_the_device() {
+        let mut ui = demo();
+        ui.pick(0, 0);
+        assert_eq!(ui.field(0), 0, "shown before the device answers");
+        ui.app.head.anc = 1;
+        assert_eq!(ui.field(0), 1, "the headset's own button wins");
+        ui.pick(0, 0);
+        assert!(!ui.expired());
+        ui.picked[0].as_mut().unwrap().1 -= HOLD;
+        assert!(ui.expired() && !ui.expired(), "one repaint when an ignored pick runs out");
+        assert_eq!(ui.field(0), 1);
+    }
+
+    #[test]
+    fn headset_settings_stay_usable_without_a_second_output() {
+        let mut ui = demo();
+        ui.page = Page::Headset;
+        ui.app.spares.clear();
+        draw(&mut ui);
+        assert!(ui.hots.iter().any(|h| h.act == Act::Field(0, 0)));
+        ui.app.gg = true;
+        draw(&mut ui);
+        assert!(!ui.hots.iter().any(|h| matches!(h.act, Act::Field(..) | Act::FieldSlide(_))), "GG owns the headset");
     }
 
     #[test]
