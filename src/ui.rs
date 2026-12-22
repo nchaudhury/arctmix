@@ -658,13 +658,21 @@ impl Ui {
         g.right("Game", &g.body, rect(140.0, 560.0, 60.0, 80.0), SECOND);
         self.slider(g, 224.0, 600.0, 400.0, Act::ChatMix, 0.5);
         g.left("Chat", &g.body, rect(648.0, 560.0, 60.0, 80.0), SECOND);
-        let (line, color) = match self.app.direct.first() {
-            Some(name) => (format!("{name} skips the mixer. Set its output to Default"), WARN),
-            None if !self.app.running() => ("Starting".into(), MUTED),
-            None if self.app.head.power == Power::Off => ("Headset off, playing to line out".into(), MUTED),
-            None => ("Playing to the headset".into(), MUTED),
+        let status = |y, h| rect(736.0, y, 220.0, h);
+        // two lines, so that a long name can never push the advice out of sight
+        if let Some(name) = self.app.direct.first() {
+            g.right(&format!("{name} skips the mixer"), &g.small, status(580.0, 20.0), WARN);
+            g.right("Set its output to Default", &g.small, status(600.0, 20.0), WARN);
+            return;
+        }
+        let line = if !self.app.running() {
+            "Starting"
+        } else if self.app.head.power == Power::Off {
+            "Headset off, playing to line out"
+        } else {
+            "Playing to the headset"
         };
-        g.right(&line, &g.small, rect(736.0, 560.0, 220.0, 80.0), color);
+        g.right(line, &g.small, status(560.0, 80.0), MUTED);
     }
 
     fn equalizer(&mut self, g: &Gfx) {
@@ -1370,6 +1378,19 @@ mod tests {
         // near the top of the track of strip n, where no knob is
         let top_of_track = |n: usize| px[252 * w + ((strip(n).left + 76.0) * 1.5) as usize];
         assert_eq!([top_of_track(0), top_of_track(4), top_of_track(5)], [LINE, CARD, LINE], "master, a channel, the microphone");
+    }
+
+    #[test]
+    fn the_advice_about_a_skipping_program_is_never_cut_off() {
+        let mut ui = demo();
+        let mut second_line = |name: &str| {
+            ui.app.direct = vec![name.into()];
+            let (w, _, px) = draw(&mut ui);
+            (900..930).flat_map(|y| px[y * w + 1104..y * w + 1434].to_vec()).collect::<Vec<u32>>()
+        };
+        let short = second_line("vlc");
+        assert!(short.iter().any(|p| *p != CARD));
+        assert!(short == second_line("SomeVeryLongProgramName-Win64-Shipping"), "the advice must not depend on the name");
     }
 
     #[test]
