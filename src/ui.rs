@@ -4,6 +4,7 @@ use crate::app::App;
 use crate::config::{Eq, NAMES};
 use crate::dsp::{Band, Coef, Kind, tone_bands, total_db};
 use crate::hid::{Power, Set, State};
+use crate::setup::Installed;
 use windows::Win32::{
     Foundation::*,
     Graphics::{Direct2D::Common::*, Direct2D::*, DirectWrite::*, Dxgi::Common::*},
@@ -51,6 +52,7 @@ pub enum Act {
     Spare,
     FlatWhenOff,
     Exclusive,
+    Plugin,
     Mute(usize),
     ChatMix,
     Lock,
@@ -69,8 +71,8 @@ pub enum Act {
     Tuned,
     Field(usize, u8),
     FieldSlide(usize),
-    CloseGg,
-    ReplaceGg,
+    CloseRival,
+    ReplaceRival,
     Autostart,
 }
 
@@ -351,6 +353,8 @@ pub enum After {
     /// The programs of a channel that do not fit in its strip.
     MoreMenu(usize),
     SpareMenu,
+    /// Install or remove the plug-in, with admin rights.
+    Plugin,
 }
 
 impl Ui {
@@ -534,19 +538,19 @@ impl Ui {
 
     /// Explains why sound or controls are not ours yet. Returns true if it drew.
     fn notice(&mut self, g: &Gfx, y: f32) -> bool {
-        let (text, gg) = if self.app.gg {
-            ("SteelSeries GG is running and controls the headset. Close it to use this app", true)
+        let (text, rival) = if self.app.rival {
+            ("Another headset program is running and controls the headset. Close it to use this app", true)
         } else if !self.app.headset_found() {
             ("Waiting for the headset's base station", false)
-        } else if self.app.spares.is_empty() {
+        } else if self.app.spares.is_empty() && !self.app.direct_sound() {
             ("No second output found. Programs need one to play into, for example a monitor or the PC's own speakers", false)
         } else {
             return false;
         };
         g.fill(rect(24.0, y, 952.0, 48.0), 10.0, CARD);
         g.left(text, &g.body, rect(44.0, y, 800.0, 48.0), TEXT);
-        if gg {
-            self.button(g, rect(856.0, y + 8.0, 104.0, 32.0), "Close GG", Act::CloseGg, true);
+        if rival {
+            self.button(g, rect(856.0, y + 8.0, 104.0, 32.0), "Close it", Act::CloseRival, true);
         }
         true
     }
@@ -597,14 +601,18 @@ impl Ui {
             let ceiling = if master || mic { 1.0 } else { self.app.cfg.master };
             g.fill(rect(x + 74.0, top + (1.0 - ceiling) * len, 4.0, ceiling * len), 2.0, LINE);
             let y = top + (1.0 - v) * len;
-            // live level, on a 60 dB scale; the microphone goes straight to programs, so it has none
-            if !mic {
-                let peak = if master { self.app.peaks.iter().fold(0f32, |m, p| m.max(*p)) } else { self.app.peaks[slot] };
-                let lit = ((20.0 * peak.max(1e-4).log10() + 60.0) / 60.0).clamp(0.0, 1.0) * len;
-                g.fill(rect(x + 92.0, top, 4.0, len), 2.0, RAISED);
-                if lit > 1.0 {
-                    g.fill(rect(x + 92.0, top + len - lit, 4.0, lit), 2.0, ACCENT);
-                }
+            // live level, on a 60 dB scale
+            let peak = if master {
+                self.app.peaks.iter().fold(0f32, |m, p| m.max(*p))
+            } else if mic {
+                self.app.mic_peak
+            } else {
+                self.app.peaks[slot]
+            };
+            let lit = ((20.0 * peak.max(1e-4).log10() + 60.0) / 60.0).clamp(0.0, 1.0) * len;
+            g.fill(rect(x + 92.0, top, 4.0, len), 2.0, RAISED);
+            if lit > 1.0 {
+                g.fill(rect(x + 92.0, top + len - lit, 4.0, lit), 2.0, ACCENT);
             }
             let cap = rect(x + 62.0, y - 9.0, 28.0, 18.0);
             g.fill(cap, 5.0, if over { TEXT } else { 0xd2d2d6 });
@@ -630,6 +638,9 @@ impl Ui {
                 self.button(g, rect(x + 16.0, 496.0, 120.0, 32.0), label, Act::Lock, self.app.cfg.lock_volume);
             } else if mic {
                 g.left("Headset microphone", &g.small, rect(x + 16.0, 440.0, 128.0, 20.0), MUTED);
+                if self.app.mic_blocked {
+                    g.left("Blocked by Windows", &g.small, rect(x + 16.0, 460.0, 128.0, 20.0), WARN);
+                }
             } else {
                 let list: Vec<(usize, String)> = self.app.apps.iter().enumerate().filter(|a| a.1.channel == slot).map(|(i, a)| (i, a.name.clone())).collect();
                 if list.is_empty() {
@@ -687,7 +698,7 @@ impl Ui {
         self.segments(g, rect(24.0, 88.0, 360.0, 36.0), &NAMES, self.channel, Act::Channel);
         let e = self.app.cfg.eq[self.channel].clone();
         self.button(g, rect(716.0, 90.0, 72.0, 32.0), "Flat", Act::Flat, false);
-        self.button(g, rect(796.0, 90.0, 120.0, 32.0), "Nova Pro tuning", Act::Tuned, false);
+        self.button(g, rect(796.0, 90.0, 120.0, 32.0), "Default tuning", Act::Tuned, false);
         self.switch(g, 936.0, 94.0, Act::EqOn, e.on);
 
         g.fill(GRAPH, 12.0, CARD);
@@ -801,7 +812,7 @@ impl Ui {
     fn headset(&mut self, g: &Gfx) {
         let noticed = self.notice(g, 592.0);
         // the settings go over USB, so they work without a second output or the headset's sound device
-        let live = self.app.head.present && !self.app.gg;
+        let live = self.app.head.present && !self.app.rival;
         for (i, f) in FIELDS.iter().enumerate() {
             let (x, row) = (24.0 + (i / 7) as f32 * 484.0, (i % 7) as f32);
             if row == 0.0 {
@@ -828,13 +839,27 @@ impl Ui {
     }
 
     fn settings(&mut self, g: &Gfx) {
+        let direct = self.app.direct_sound();
+        let plugin = match self.app.plugin {
+            _ if self.app.installing => Some("Working\u{2026}"),
+            Installed::Yes => Some("Remove plug-in"),
+            Installed::Old => Some("Update plug-in"),
+            Installed::No => crate::setup::available().then_some("Install plug-in"),
+        };
         let delay = match self.app.delay() {
+            _ if direct => "The audio plug-in does the EQ inside Windows. Programs play straight to the headset".into(),
+            _ if self.app.install_failed => "The plug-in could not be changed. The sound works as before".into(),
+            _ if self.app.plugin == Installed::Yes => "Windows did not start the audio plug-in, so this app mixes the sound itself".into(),
+            measured if plugin.is_some() => {
+                let now = measured.map_or(String::new(), |(ms, _)| format!("Measured delay {ms:.0} ms. "));
+                now + "The audio plug-in adds none. Windows asks for admin rights, and sound stops briefly"
+            }
             Some((ms, true)) => format!("Uses the headset for this app alone. Measured delay {ms:.0} ms"),
             Some((ms, false)) => format!("The headset is shared right now. Measured delay {ms:.0} ms"),
             None => "Uses the headset for this app alone. The delay is measured while sound plays".into(),
         };
         let rows = [
-            (Act::Exclusive, "Shortest delay", delay.as_str(), self.app.cfg.exclusive),
+            (Act::Exclusive, if direct { "No added delay" } else { "Shortest delay" }, delay.as_str(), self.app.cfg.exclusive),
             (Act::Autostart, "Start with Windows", "Opens in the tray when you sign in", self.app.autostart),
             (
                 Act::Lock,
@@ -849,10 +874,10 @@ impl Ui {
                 self.app.cfg.flat_when_off,
             ),
             (
-                Act::ReplaceGg,
-                "Close SteelSeries GG at startup",
-                "Only matters while GG is installed. It would overwrite the headset's settings",
-                self.app.cfg.replace_gg,
+                Act::ReplaceRival,
+                "Close other headset software at startup",
+                "Only matters while such software is installed. It would overwrite the headset's settings",
+                self.app.cfg.close_rival,
             ),
         ];
         g.fill(rect(24.0, 80.0, 952.0, 480.0), 14.0, CARD);
@@ -860,20 +885,35 @@ impl Ui {
             let y = 80.0 + i as f32 * 80.0;
             g.left(title, &g.title, rect(44.0, y + 16.0, 700.0, 24.0), TEXT);
             g.left(help, &g.small, rect(44.0, y + 42.0, 800.0, 20.0), MUTED);
-            self.switch(g, 916.0, y + 28.0, act, on);
+            if act == Act::Exclusive
+                && let Some(label) = plugin
+            {
+                self.button(g, rect(if direct { 816.0 } else { 756.0 }, y + 24.0, 140.0, 32.0), label, Act::Plugin, false);
+            }
+            // the switch belongs to the app's own mixing, which the plug-in replaces
+            if act != Act::Exclusive || !direct {
+                self.switch(g, 916.0, y + 28.0, act, on);
+            }
             g.line(at(44.0, y + 80.0), at(956.0, y + 80.0), LINE);
         }
         g.left("Programs play into", &g.title, rect(44.0, 496.0, 500.0, 24.0), TEXT);
         g.left(
-            "Pick an output you do not use. It is muted while this app runs, and the mix goes to the headset",
+            if direct {
+                "With the plug-in, no second output is needed"
+            } else {
+                "Pick an output you do not use. It is muted while this app runs, and the mix goes to the headset"
+            },
             &g.small,
             rect(44.0, 522.0, 620.0, 20.0),
             MUTED,
         );
         let name = self.app.spare().map_or("None found".to_string(), |d| d.name.clone());
-        self.button(g, rect(676.0, 504.0, 280.0, 32.0), &name, Act::Spare, false);
-        g.left(&format!("Arctis {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 568.0, 100.0, 20.0), MUTED);
-        g.left("Not affiliated with SteelSeries", &g.small, rect(120.0, 568.0, 400.0, 20.0), MUTED);
+        if direct {
+            g.right("The headset", &g.body, rect(676.0, 504.0, 280.0, 32.0), SECOND);
+        } else {
+            self.button(g, rect(676.0, 504.0, 280.0, 32.0), &name, Act::Spare, false);
+        }
+        g.left(&format!("Arct*Mix {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 568.0, 100.0, 20.0), MUTED);
         self.notice(g, 600.0);
     }
 
@@ -933,7 +973,7 @@ impl Ui {
     }
 
     fn pick(&mut self, i: usize, v: u8) {
-        if self.app.gg || self.field(i) == v {
+        if self.app.rival || self.field(i) == v {
             return;
         }
         self.picked[i] = Some((v, Instant::now(), (FIELDS[i].get)(&self.app.head)));
@@ -979,6 +1019,7 @@ impl Ui {
             Act::App(i) => return After::AppMenu(i),
             Act::More(c) => return After::MoreMenu(c),
             Act::Spare => return After::SpareMenu,
+            Act::Plugin => return After::Plugin,
             Act::Lock => {
                 self.app.toggle_lock();
                 return After::Nothing;
@@ -987,12 +1028,12 @@ impl Ui {
                 self.pick(i, v);
                 return After::Nothing;
             }
-            Act::CloseGg => {
-                self.app.close_gg();
+            Act::CloseRival => {
+                self.app.close_rival();
                 return After::Nothing;
             }
-            Act::ReplaceGg => {
-                self.app.cfg.replace_gg ^= true;
+            Act::ReplaceRival => {
+                self.app.cfg.close_rival ^= true;
                 return After::Nothing;
             }
             Act::Autostart => {
@@ -1241,6 +1282,7 @@ mod tests {
         };
         app.cfg.volume = [0.85, 1.0, 0.7, 1.0];
         app.peaks = [0.32, 0.06, 0.2, 0.0];
+        app.mic_peak = 0.1;
         app.apps = [("eldenring", 0), ("Discord", 1), ("Spotify", 2), ("brave", 2), ("vlc", 2), ("firefox", 2)]
             .map(|(n, c)| Row { name: n.into(), channel: c })
             .to_vec();
@@ -1288,7 +1330,7 @@ mod tests {
         }
     }
 
-    /// Set ARCTIS_SHOTS to a folder to keep the pictures (used for the README).
+    /// Set ARCTMIX_SHOTS to a folder to keep the pictures (used for the README).
     #[test]
     fn every_page_draws_and_keeps_its_controls_inside_the_window() {
         let mut ui = demo();
@@ -1305,7 +1347,7 @@ mod tests {
                     assert!(a.act == b.act || apart || (sits_on_graph(a) && sits_on_graph(b)), "{name}: {:?} overlaps {:?}", a.act, b.act);
                 }
             }
-            if let Some(dir) = std::env::var_os("ARCTIS_SHOTS") {
+            if let Some(dir) = std::env::var_os("ARCTMIX_SHOTS") {
                 let mut out = format!("P6 {w} {h} 255\n").into_bytes();
                 out.extend(px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
                 std::fs::write(std::path::Path::new(&dir).join(format!("{}.ppm", name.to_lowercase())), out).unwrap();
@@ -1513,9 +1555,9 @@ mod tests {
         ui.app.spares.clear();
         draw(&mut ui);
         assert!(ui.hots.iter().any(|h| h.act == Act::Field(0, 0)));
-        ui.app.gg = true;
+        ui.app.rival = true;
         draw(&mut ui);
-        assert!(!ui.hots.iter().any(|h| matches!(h.act, Act::Field(..) | Act::FieldSlide(_))), "GG owns the headset");
+        assert!(!ui.hots.iter().any(|h| matches!(h.act, Act::Field(..) | Act::FieldSlide(_))), "the other software owns the headset");
     }
 
     #[test]

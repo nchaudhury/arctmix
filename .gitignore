@@ -1,4 +1,5 @@
 /target
+/apo/target
 
 # local planning notes and captures, not for the public repo
 /task_plan.md
@@ -10,4 +11,4 @@
 # this PC has no MSVC build tools: local linker setup
 /.local
 /.cargo
-/arctis.exe
+/arctmix.exe

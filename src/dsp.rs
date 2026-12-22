@@ -1,4 +1,4 @@
-//! EQ filters: RBJ biquads designed with Q, as Sonar draws and applies them.
+//! EQ filters: RBJ biquads designed with Q.
 use std::f64::consts::PI;
 
 pub const RATE: f64 = 96_000.0;
@@ -31,8 +31,8 @@ impl Kind {
 /// Normalised coefficients (a0 = 1).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Coef {
-    b: [f64; 3],
-    a: [f64; 2],
+    pub b: [f64; 3],
+    pub a: [f64; 2],
 }
 
 impl Band {
@@ -64,12 +64,103 @@ impl Band {
         };
         Coef { b: b.map(|x| x / a[0]), a: [a[1] / a[0], a[2] / a[0]] }
     }
+
+    /// The same curve as `coef`, for sound at another rate. Designing at 48 kHz directly would bend the treble by up to
+    /// 1.5 dB, and converting the sound to 96 kHz would add delay. Not for the audio thread: it compares some 20 designs.
+    pub fn coef_at(&self, rate: f64) -> Coef {
+        if !self.on {
+            return Coef::FLAT;
+        }
+        if rate == RATE {
+            return self.coef();
+        }
+        // a cut is the inverse of a boost, and the boost's sharper poles convert more exactly
+        let cut = self.kind.has_gain() && self.gain < 0.0;
+        let want = Band { gain: if cut { -self.gain } else { self.gain }, ..*self }.coef();
+        let grid: Vec<(f64, f64)> = (0..64)
+            .map(|i| 20.0 * 1000f64.powf(i as f64 / 63.0))
+            .chain([self.freq as f64])
+            .map(|f| (f, want.db(f)))
+            .filter(|(f, db)| *f < rate / 2.0 && *db > -60.0)
+            .collect();
+        let a = scale_roots(want.a, RATE / rate);
+        let errors = |b: [f64; 3]| {
+            let c = Coef { b, a };
+            grid.iter().map(|(f, db)| c.db_at(*f, rate) - db).fold((f64::MAX, f64::MIN), |(lo, hi), e| (lo.min(e), hi.max(e)))
+        };
+        // first design: move the zeros like the poles, with the level error split evenly
+        let z = scale_roots([want.b[1] / want.b[0], want.b[2] / want.b[0]], RATE / rate);
+        let (lo, hi) = errors([1.0, z[0], z[1]]);
+        let level = 10f64.powf(-(lo + hi) / 40.0);
+        let mut best = ((hi - lo) / 2.0, [level, level * z[0], level * z[1]]);
+        // the others: hit the curve exactly at 0 Hz and two more points
+        for middle in [0.15, 0.3, 0.5, 0.7, 0.85] {
+            for top in [0.75, 0.83, 0.9, 0.97] {
+                let (f, top) = (self.freq as f64, top * rate / 2.0);
+                let mid = if f < 0.95 * top { f } else { middle * top };
+                let Some(b) = zeros_through(&want, a, [mid, top], rate) else { continue };
+                let (lo, hi) = errors(b);
+                if hi.max(-lo) < best.0 {
+                    best = (hi.max(-lo), b);
+                }
+            }
+        }
+        let b = best.1;
+        if cut { Coef { b: [1.0 / b[0], a[0] / b[0], a[1] / b[0]], a: [b[1] / b[0], b[2] / b[0]] } } else { Coef { b, a } }
+    }
+}
+
+/// Moves the roots of z^2 + c0 z + c1 to where they belong when each sample lasts `e` times as long.
+fn scale_roots([c0, c1]: [f64; 2], e: f64) -> [f64; 2] {
+    let d = c0 * c0 / 4.0 - c1;
+    if d < 0.0 {
+        let r = c1.sqrt();
+        let turn = (-c0 / 2.0 / r).clamp(-1.0, 1.0).acos() * e;
+        return [-2.0 * r.powf(e) * turn.cos(), r.powf(2.0 * e)];
+    }
+    let [p, q] = [d.sqrt(), -d.sqrt()].map(|d| d - c0 / 2.0).map(|r| r.abs().powf(e) * if r < 0.0 { (PI * e).cos() } else { 1.0 });
+    [-(p + q), p * q]
+}
+
+/// The numerator that gives `want`'s gain at 0 Hz and at two more frequencies over the poles `a`, if there is one.
+fn zeros_through(want: &Coef, a: [f64; 2], freqs: [f64; 2], rate: f64) -> Option<[f64; 3]> {
+    // the squared size of a three-term polynomial on the unit circle is a parabola in cos w
+    let power =
+        |c: [f64; 3], cos: f64| c[0] * c[0] + c[1] * c[1] + c[2] * c[2] + 2.0 * c[1] * (c[0] + c[2]) * cos + 2.0 * c[0] * c[2] * (2.0 * cos * cos - 1.0);
+    let point = |f: f64| {
+        let (x, wide) = ((2.0 * PI * f / rate).cos(), (2.0 * PI * f / RATE).cos());
+        (x, power(want.b, wide) / power([1.0, want.a[0], want.a[1]], wide) * power([1.0, a[0], a[1]], x))
+    };
+    let [(x0, y0), (x1, y1), (x2, y2)] = [0.0, freqs[0], freqs[1]].map(point);
+    let slope = (y1 - y0) / (x1 - x0);
+    let bend = ((y2 - y1) / (x2 - x1) - slope) / (x2 - x0);
+    let at_top = y0 + slope * (-1.0 - x0) + bend * (-1.0 - x0) * (-1.0 - x1);
+    if y0 < 0.0 || at_top < 0.0 {
+        return None;
+    }
+    let (low, high) = (y0.sqrt(), at_top.sqrt());
+    let sum = (low + high) / 2.0;
+    let d = sum * sum - bend;
+    let b0 = (sum + d.max(0.0).sqrt()) / 2.0;
+    (d >= 0.0 && b0 > 0.0).then_some([b0, (low - high) / 2.0, sum - b0])
 }
 
 impl Coef {
+    pub const FLAT: Self = Self { b: [1.0, 0.0, 0.0], a: [0.0; 2] };
+
+    #[allow(dead_code)] // for the plug-in
+    /// Whether the filter settles, and is a filter at all: the plug-in gets these numbers from outside.
+    pub fn stable(&self) -> bool {
+        self.b.iter().all(|b| b.abs() < 1e3) && self.a[1].abs() < 1.0 && self.a[0].abs() < 1.0 + self.a[1]
+    }
+
     /// Gain in dB at `freq`.
     pub fn db(&self, freq: f64) -> f64 {
-        let w = 2.0 * PI * freq / RATE;
+        self.db_at(freq, RATE)
+    }
+    /// The same for a filter that runs at `rate`.
+    pub fn db_at(&self, freq: f64, rate: f64) -> f64 {
+        let w = 2.0 * PI * freq / rate;
         let mag2 = |c0: f64, c1: f64, c2: f64| {
             let re = c0 + c1 * w.cos() + c2 * (2.0 * w).cos();
             let im = c1 * w.sin() + c2 * (2.0 * w).sin();
@@ -97,14 +188,18 @@ pub struct Chain {
 
 impl Chain {
     pub fn set(&mut self, bands: impl Iterator<Item = Band>) {
+        self.set_coefs(bands.map(|b| if b.on { b.coef() } else { Coef::FLAT }));
+    }
+    /// Allocates only when there are more filters than ever before.
+    pub fn set_coefs(&mut self, coefs: impl Iterator<Item = Coef>) {
         self.coefs.clear();
-        self.coefs.extend(bands.map(|b| if b.on { b.coef() } else { Coef { b: [1.0, 0.0, 0.0], a: [0.0; 2] } }));
+        self.coefs.extend(coefs);
         self.state.resize(self.coefs.len(), [[0.0; 2]; 2]);
     }
 
     pub fn run(&mut self, frames: &mut [[f32; 2]]) {
         for (c, state) in self.coefs.iter().zip(&mut self.state) {
-            if *c == (Coef { b: [1.0, 0.0, 0.0], a: [0.0; 2] }) {
+            if *c == Coef::FLAT {
                 *state = Default::default(); // or old memory would come back when the filter does
                 continue;
             }
@@ -136,12 +231,13 @@ pub struct Leveler {
 }
 
 impl Leveler {
-    pub fn run(&mut self, frames: &mut [[f32; 2]]) {
+    /// `ms` is the number of frames in a millisecond.
+    pub fn run(&mut self, frames: &mut [[f32; 2]], ms: usize) {
         if self.amount <= 0.0 {
             self.gain = 0.0;
             return;
         }
-        for chunk in frames.chunks_mut(96) {
+        for chunk in frames.chunks_mut(ms) {
             let p = chunk.iter().map(|f| f[0] * f[0] + f[1] * f[1]).sum::<f32>() / (2 * chunk.len()) as f32;
             // 20 ms up, 400 ms down
             self.power += (p - self.power) * if p > self.power { 0.05 } else { 0.0025 };
@@ -233,10 +329,45 @@ mod tests {
 
     /// Peak of the user's EQ at a 96 kHz design rate; an independent Python model gives 4.38 dB at 7162 Hz.
     #[test]
-    fn user_curve_peaks_where_sonar_does() {
+    fn user_curve_peaks_where_the_model_does() {
         let c: Vec<_> = user_eq().iter().map(Band::coef).collect();
         let (f, db) = (2000..20000).map(|i| i as f64).map(|f| (f, total_db(&c, f))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
         assert!((db - 4.38).abs() < 0.01 && (f - 7162.0).abs() < 30.0, "{db} at {f}");
+    }
+
+    fn worst(bands: &[Band], rate: f64) -> f64 {
+        let (want, got): (Vec<_>, Vec<_>) = bands.iter().map(|b| (b.coef(), b.coef_at(rate))).unzip();
+        let off = |f: f64| (total_db(&want, f) - got.iter().map(|c| c.db_at(f, rate)).sum::<f64>()).abs();
+        (0..400).map(|i| 20.0 * 1000f64.powf(i as f64 / 400.0)).map(off).fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn the_curve_is_the_same_at_other_rates() {
+        assert_eq!(worst(&user_eq(), RATE), 0.0);
+        assert!(worst(&user_eq(), 48_000.0) < 0.1, "{}", worst(&user_eq(), 48_000.0));
+        assert!(worst(&user_eq(), 44_100.0) < 0.2, "{}", worst(&user_eq(), 44_100.0));
+    }
+
+    /// Every slider position gives a filter that settles, and in the range music lives in, the right curve.
+    #[test]
+    fn no_setting_makes_an_unstable_filter() {
+        use Kind::*;
+        for kind in [Peak, LowShelf, HighShelf, LowPass, HighPass, Notch] {
+            for f in (0..=30).map(|i| 20.0 * 1000f32.powf(i as f32 / 30.0)) {
+                for gain in [-12.0, -6.0, -0.1, 0.0, 0.1, 6.0, 12.0] {
+                    for q in [0.5, 0.707, 2.0, 10.0] {
+                        let b = Band::new(kind, f, gain, q);
+                        for rate in [44_100.0, 48_000.0, 192_000.0] {
+                            let c = b.coef_at(rate);
+                            assert!(c.stable(), "{b:?} at {rate}: {c:?}");
+                        }
+                        if f <= 12_000.0 && kind == Peak {
+                            assert!(worst(&[b], 48_000.0) < 0.8, "{b:?}: {}", worst(&[b], 48_000.0));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The audio path must do what the drawn curve says.
@@ -259,7 +390,7 @@ mod tests {
     fn leveler_narrows_the_gap_between_loud_and_quiet() {
         let settled = |amp: f64, amount: f32| {
             let mut x: Vec<[f32; 2]> = (0..192_000).map(|i| [((2.0 * PI * 997.0 * i as f64 / RATE).sin() * amp) as f32; 2]).collect();
-            Leveler { amount, ..Default::default() }.run(&mut x);
+            Leveler { amount, ..Default::default() }.run(&mut x, 96);
             20.0 * x[144_000..].iter().fold(0f32, |m, f| m.max(f[0].abs())).log10()
         };
         let gap = |amount| settled(0.5, amount) - settled(0.05, amount);
