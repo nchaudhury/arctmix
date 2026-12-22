@@ -86,6 +86,22 @@ struct Hot {
     drag: Drag,
 }
 
+/// A program picked up from its strip. Kept by name, because the list can change while the button is down.
+struct Carry {
+    app: String,
+    from: (f32, f32),
+    /// Where it is now; none until the mouse really moves, so a click stays a click.
+    at: Option<(f32, f32)>,
+}
+
+/// The card of strip `n`: the master, the four channels, the microphone.
+fn strip(n: usize) -> D2D_RECT_F {
+    rect(24.0 + n as f32 * 160.0, 80.0, 152.0, 464.0)
+}
+fn channel_at(x: f32, y: f32) -> Option<usize> {
+    (0..NAMES.len()).find(|c| inside(&strip(c + 1), x, y))
+}
+
 /// One headset setting: how to read it from the device state and how to write it.
 struct Field {
     group: &'static str,
@@ -134,6 +150,7 @@ pub struct Ui {
     hots: Vec<Hot>,
     hover: Option<Act>,
     held: Option<Hot>,
+    carry: Option<Carry>,
     focus: Option<Act>,
     /// Headset values the user just picked, shown until the device confirms them.
     picked: [Option<(u8, std::time::Instant)>; FIELDS.len()],
@@ -336,6 +353,7 @@ impl Ui {
             hots: vec![],
             hover: None,
             held: None,
+            carry: None,
             focus: None,
             picked: [None; FIELDS.len()],
         }
@@ -523,12 +541,16 @@ impl Ui {
 
     fn mixer(&mut self, g: &Gfx) {
         const ICONS: [&str; 6] = ["\u{E9E9}", "\u{E7FC}", "\u{E8BD}", "\u{E8D6}", "\u{E71D}", "\u{E720}"];
+        let carried = self.carry.as_ref().and_then(|c| Some((c.app.clone(), c.at?)));
         for (n, icon) in ICONS.iter().enumerate() {
             let slot = n.wrapping_sub(1); // 0..=3 are channels; the first strip is the master, the last the microphone
             let (master, mic) = (n == 0, n == 5);
-            let x = 24.0 + n as f32 * 160.0;
-            let card = rect(x, 80.0, 152.0, 464.0);
+            let card = strip(n);
+            let x = card.left;
             g.fill(card, 14.0, CARD);
+            if !master && !mic && carried.as_ref().is_some_and(|(_, (x, y))| channel_at(*x, *y) == Some(slot)) {
+                g.stroke(card, 14.0, ACCENT, 2.0);
+            }
             g.left(icon, &g.icon, rect(x + 16.0, 88.0, 24.0, 40.0), SECOND);
             g.left(
                 if master {
@@ -606,14 +628,22 @@ impl Ui {
                     if self.hot(r, act, Drag::Click) {
                         g.fill(r, 6.0, RAISED);
                     }
-                    g.left(&name, &g.small, rect(x + 16.0, r.top, 96.0, 28.0), TEXT);
+                    g.left(&name, &g.small, rect(x + 16.0, r.top, 96.0, 28.0), if carried.as_ref().is_some_and(|c| c.0 == name) { MUTED } else { TEXT });
                     g.right("\u{E712}", &g.icon, rect(x + 112.0, r.top, 24.0, 28.0), MUTED);
                 }
             }
         }
-        if self.notice(g, 560.0) {
-            return;
+        if !self.notice(g, 560.0) {
+            self.chatmix(g);
         }
+        if let Some((name, (x, y))) = carried {
+            let r = rect(x - 60.0, y - 14.0, 120.0, 28.0);
+            g.fill(r, 6.0, ACCENT);
+            g.mid(&name, &g.small, r, ON_ACCENT);
+        }
+    }
+
+    fn chatmix(&mut self, g: &Gfx) {
         g.fill(rect(24.0, 560.0, 952.0, 80.0), 14.0, CARD);
         g.left("ChatMix", &g.title, rect(44.0, 560.0, 100.0, 80.0), TEXT);
         g.right("Game", &g.body, rect(140.0, 560.0, 60.0, 80.0), SECOND);
@@ -765,7 +795,7 @@ impl Ui {
             (
                 Act::Lock,
                 "Lock volume at 100%",
-                "Volume keys and other programs can no longer change it. The channel faders and the headset wheel still work",
+                "Sets the master and all channels to 100%. Volume keys and other programs can no longer change it; the channel faders still work",
                 self.app.cfg.lock_volume,
             ),
             (
@@ -969,6 +999,9 @@ impl Ui {
         } else if h.drag != Drag::Click {
             self.drag_to(h, x, y);
         }
+        if let Act::App(i) = h.act {
+            self.carry = self.app.apps.get(i).map(|a| Carry { app: a.name.clone(), from: (x, y), at: None });
+        }
         self.held = Some(h);
         After::Nothing
     }
@@ -980,14 +1013,35 @@ impl Ui {
             self.drag_to(h, x, y);
             return true;
         }
+        if let Some(c) = &mut self.carry
+            && (c.at.is_some() || (x - c.from.0).hypot(y - c.from.1) > 5.0)
+        {
+            c.at = Some((x, y));
+            return true;
+        }
         let over = self.find(x, y).map(|h| h.act);
         std::mem::replace(&mut self.hover, over) != over
     }
     pub fn up(&mut self, x: f32, y: f32) -> After {
-        match self.held.take() {
+        let held = self.held.take();
+        let carry = self.carry.take();
+        if let Some(Carry { app, at: Some(_), .. }) = carry {
+            if let Some(c) = channel_at(x, y).filter(|c| *c != self.app.cfg.route(&app)) {
+                self.app.send_app(&app, c);
+            }
+            return After::Nothing;
+        }
+        match held {
+            Some(Hot { r, act: Act::App(_), .. }) if inside(&r, x, y) => {
+                carry.and_then(|c| self.app.apps.iter().position(|a| a.name == c.app)).map_or(After::Nothing, After::AppMenu)
+            }
             Some(h) if h.drag == Drag::Click && inside(&h.r, x, y) => self.click(h.act),
             _ => After::Nothing,
         }
+    }
+    /// The mouse was taken away mid-press, or Escape was pressed: nothing is dropped.
+    pub fn cancel(&mut self) {
+        (self.held, self.carry) = (None, None);
     }
     pub fn leave(&mut self) {
         self.hover = None;
@@ -1024,6 +1078,10 @@ impl Ui {
     /// Tab moves, Space or Enter presses, arrows change the focused control.
     pub fn key(&mut self, key: u16, shift: bool) -> After {
         const TAB: u16 = 9;
+        if key == 0x1b {
+            self.cancel();
+            return After::Nothing;
+        }
         let stops: Vec<Hot> = self.hots.iter().filter(|h| h.act != Act::Point(usize::MAX)).copied().collect();
         if stops.is_empty() {
             return After::Nothing;
@@ -1210,7 +1268,7 @@ mod tests {
             ui.up(r.left + 5.0, r.top + 5.0)
         };
         press(&mut ui, Act::Lock);
-        assert!(ui.app.cfg.lock_volume && ui.app.cfg.master == 1.0);
+        assert!(ui.app.cfg.lock_volume && ui.app.cfg.master == 1.0 && ui.app.cfg.volume == [1.0; 4]);
         ui.set_value(Act::Master, 0.3);
         ui.set_value(Act::Fader(1), 0.2);
         assert!(ui.app.cfg.master == 1.0 && (ui.app.cfg.volume[1] - 0.2).abs() < 1e-6, "the lock holds the master, not the mixer");
@@ -1219,6 +1277,34 @@ mod tests {
         assert!((ui.app.cfg.master - 0.3).abs() < 1e-6);
         assert!(matches!(press(&mut ui, Act::App(1)), After::AppMenu(1)));
         assert!(matches!(press(&mut ui, Act::More(2)), After::MoreMenu(2)), "programs that do not fit stay reachable");
+    }
+
+    #[test]
+    fn programs_are_dragged_between_channels() {
+        let mut ui = demo();
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::App(1)).unwrap().r;
+        let (x, y) = (r.left + 20.0, r.top + 10.0);
+        ui.down(x, y);
+        ui.moved(x + 2.0, y);
+        ui.app.apps.swap(0, 1);
+        assert!(matches!(ui.up(x + 2.0, y), After::AppMenu(0)), "a shaky click opens the menu of the program that was pressed");
+        ui.app.apps.swap(0, 1);
+        let mut drop_at = |to: (f32, f32), escape: bool| {
+            ui.down(x, y);
+            ui.moved(to.0, to.1);
+            draw(&mut ui);
+            if escape {
+                ui.key(0x1b, false);
+            }
+            assert!(matches!(ui.up(to.0, to.1), After::Nothing));
+            ui.app.cfg.route("Discord")
+        };
+        let mid = |n| (strip(n).left + 70.0, 300.0);
+        assert_eq!(drop_at(mid(3), true), 1, "Escape cancels");
+        assert_eq!([drop_at(mid(0), false), drop_at(mid(5), false), drop_at((500.0, 620.0), false)], [1; 3], "only channels take programs");
+        assert_eq!(drop_at(mid(3), false), 2);
+        assert_eq!(ui.app.apps.iter().find(|a| a.name == "Discord").unwrap().channel, 2, "the row moves even while no sound runs");
     }
 
     #[test]
