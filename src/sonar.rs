@@ -8,11 +8,7 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::core::{HSTRING, Result, w};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Channel { Game, Chat, Media, Aux }
-pub const CHANNELS: [Channel; 4] = [Channel::Game, Channel::Chat, Channel::Media, Channel::Aux];
-
-/// Endpoint ids this app works with.
+/// Endpoint ids this app works with. Channels are in the order Game, Chat, Media, Aux.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Devices { pub channels: [String; 4], pub mic_in: Option<String>, pub mic_feed: Option<String>, pub mic_out: Option<String>, pub headphones: String }
 

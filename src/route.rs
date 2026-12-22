@@ -6,7 +6,7 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::CLSCTX_ALL;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::RoGetActivationFactory;
-use windows::core::{HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, Interface, PWSTR, Result, interface};
+use windows::core::{HRESULT, HSTRING, IUnknown, Interface, PWSTR, Result, interface};
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct App { pub pid: u32, pub name: String, pub device: usize }
@@ -78,10 +78,3 @@ pub fn send_app(pid: u32, device: &str) -> Result<()> {
     for role in [eConsole, eMultimedia] { unsafe { p.set_endpoint(pid, eRender, role, std::mem::transmute_copy(&path)).ok()?; } }
     Ok(())
 }
-
-/// The device id Windows has stored for a program, if any.
-pub fn app_device(pid: u32) -> Result<String> { unsafe {
-    let mut h = HSTRING::new();
-    policy()?.get_endpoint(pid, eRender, eMultimedia, &mut h as *mut _ as _).ok()?;
-    Ok(h.to_string_lossy())
-}}

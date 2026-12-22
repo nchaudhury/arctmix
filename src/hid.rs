@@ -23,6 +23,8 @@ pub enum Set {
     Gain(u8), Sidetone(u8), Output(u8), StreamLevels([u8; 3]),
     /// 0 off, 1 transparency, 2 noise cancelling.
     Anc(u8),
+    /// Makes the base station's dial report ChatMix turns. Not saved to the device.
+    DialEvents(bool),
 }
 
 impl Set {
@@ -46,6 +48,7 @@ impl Set {
             Sidetone(v) => (0x39, v.min(3)),
             Output(v) => (0x43, v.clamp(1, 2)),
             Anc(v) => (0xbd, v.min(2)),
+            DialEvents(v) => (0x49, v as u8),
             EqBands(b) => { r[3..12].copy_from_slice(&b.map(|x| x.min(40))[1..]); (0x33, b[0].min(40)) }
             StreamLevels([main, aux, mic]) => { r[4] = aux.min(100); r[5] = mic.min(100); (0x47, main.min(100)) }
         };
@@ -226,7 +229,7 @@ fn session(rx: &Receiver<Msg>, wake: HANDLE, state: &mut State, changed: &impl F
                         cmd.write(&s.report())?;
                         std::thread::sleep(Duration::from_millis(50));
                         // persist once the user stops dragging, not on every step
-                        save_at = Some(Instant::now() + Duration::from_millis(1500));
+                        if !matches!(s, Set::DialEvents(_)) { save_at = Some(Instant::now() + Duration::from_millis(1500)); }
                     }
                 }
             },
@@ -267,7 +270,7 @@ mod tests {
         use Set::*;
         for v in 0..=255u8 {
             for s in [AutoOff(v), OledDim(v), MicLed(v), OledBrightness(v), MicVolume(v), Transparency(v), BtAtPowerOn(v & 1 == 1), BtCall(v), HomeScreen(v),
-                      Radio(v), EqPreset(v), EqBands([v; 10]), Gain(v), Sidetone(v), Output(v), StreamLevels([v; 3]), Anc(v)] {
+                      Radio(v), EqPreset(v), EqBands([v; 10]), Gain(v), Sidetone(v), Output(v), StreamLevels([v; 3]), Anc(v), DialEvents(v & 1 == 1)] {
                 let r = s.report();
                 assert_eq!(r[0], 6);
                 assert!(![0x01, 0xa1, 0xbb, 0xeb, 0xb0].contains(&r[1]), "{s:?}");

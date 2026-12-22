@@ -1,0 +1,705 @@
+//! The window: immediate mode on Direct2D. Every paint also records the clickable areas, so
+//! hit-testing, keyboard focus and drawing can never disagree.
+use crate::app::{App, HEADSET};
+use crate::config::{Eq, MIC, NAMES};
+use crate::dsp::{Coef, Kind, tone_bands, total_db};
+use crate::hid::{Power, Set, State};
+use windows::Win32::{Foundation::*, Graphics::{Direct2D::Common::*, Direct2D::*, DirectWrite::*, Dxgi::Common::*}, UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetClientRect}};
+use windows::core::{BOOL, HSTRING, Interface, Result, w};
+use windows_numerics::Vector2;
+
+pub const SIZE: (f32, f32) = (1000.0, 664.0);
+
+// neutral graphite, one amber accent, and pure black only for the status screen
+const BG: u32 = 0x141415;
+const CARD: u32 = 0x1c1c1e;
+const RAISED: u32 = 0x29292c;
+const LINE: u32 = 0x303034;
+const TEXT: u32 = 0xededee;
+const SECOND: u32 = 0xb0b0b5;
+const MUTED: u32 = 0x8c8c93;
+const ACCENT: u32 = 0xf0a63a;
+const ON_ACCENT: u32 = 0x1a1206;
+const WARN: u32 = 0xe5705f;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Page { Mixer, Equalizer, Headset, Settings }
+const PAGES: [(Page, &str); 4] = [(Page::Mixer, "Mixer"), (Page::Equalizer, "Equalizer"), (Page::Headset, "Headset"), (Page::Settings, "Settings")];
+
+/// Everything that can be clicked, dragged or focused.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Act {
+    Page(Page), Channel(usize),
+    Fader(usize), Master, Mute(usize), ChatMix, Lock, App(usize),
+    EqOn, Point(usize), PointOn, PointKind, Freq, Gain, Q, Tone(usize), Boost, Level, Flat, Tuned,
+    Field(usize, u8), FieldSlide(usize),
+    CloseGg, ReplaceGg, Autostart,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drag { Click, Across, Up, Graph }
+#[derive(Clone, Copy)]
+struct Hot { r: D2D_RECT_F, act: Act, drag: Drag }
+
+/// One headset setting: how to read it from the device state and how to write it.
+struct Field { group: &'static str, label: &'static str, options: &'static [&'static str], get: fn(&State) -> u8, set: fn(u8) -> Set }
+const TIMES: &[&str] = &["Never", "1", "5", "10", "15", "30", "60"];
+/// An empty option list means a 1..=10 slider.
+const FIELDS: [Field; 14] = [
+    Field { group: "Listening", label: "Noise cancelling", options: &["Off", "Transparency", "On"], get: |s| s.anc, set: Set::Anc },
+    Field { group: "", label: "Transparency level", options: &[], get: |s| s.transparency, set: Set::Transparency },
+    Field { group: "", label: "Hear yourself", options: &["Off", "Low", "Medium", "High"], get: |s| s.sidetone, set: Set::Sidetone },
+    Field { group: "", label: "Gain", options: &["Low", "High"], get: |s| s.gain.wrapping_sub(1), set: |v| Set::Gain(v + 1) },
+    Field { group: "", label: "Microphone level", options: &[], get: |s| s.mic_volume, set: Set::MicVolume },
+    Field { group: "", label: "Mute light", options: &[], get: |s| s.mic_led, set: Set::MicLed },
+    Field { group: "", label: "Turn off after (min)", options: TIMES, get: |s| s.auto_off, set: Set::AutoOff },
+    Field { group: "Base station", label: "Output", options: &["Speakers", "Stream"], get: |s| s.output.wrapping_sub(1), set: |v| Set::Output(v + 1) },
+    Field { group: "", label: "Wireless mode", options: &["Speed", "Range"], get: |s| s.radio, set: Set::Radio },
+    Field { group: "", label: "Screen brightness", options: &[], get: |s| s.oled_brightness, set: Set::OledBrightness },
+    Field { group: "", label: "Dim screen after (min)", options: TIMES, get: |s| s.oled_dim, set: Set::OledDim },
+    Field { group: "", label: "Home screen", options: &["Detailed", "Simple"], get: |s| s.home_screen, set: Set::HomeScreen },
+    Field { group: "", label: "Bluetooth at power-on", options: &["Off", "On"], get: |s| s.bt_at_power_on as u8, set: |v| Set::BtAtPowerOn(v == 1) },
+    Field { group: "", label: "Game sound in calls", options: &["Keep", "\u{2212}12 dB", "Mute"], get: |s| s.bt_call, set: Set::BtCall },
+];
+
+struct Gfx { factory: ID2D1Factory, rt: ID2D1RenderTarget, brush: ID2D1SolidColorBrush, title: IDWriteTextFormat, body: IDWriteTextFormat, small: IDWriteTextFormat, mono: IDWriteTextFormat, icon: IDWriteTextFormat }
+
+pub struct Ui {
+    pub app: App,
+    pub page: Page,
+    channel: usize,
+    point: usize,
+    gfx: Option<Gfx>,
+    occluded: bool,
+    hots: Vec<Hot>,
+    hover: Option<Act>,
+    held: Option<Hot>,
+    focus: Option<Act>,
+    /// Headset values the user just picked, shown until the device confirms them.
+    picked: [Option<(u8, std::time::Instant)>; FIELDS.len()],
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F { D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h } }
+fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
+fn rgb(c: u32) -> D2D1_COLOR_F { D2D1_COLOR_F { r: (c >> 16 & 255) as f32 / 255.0, g: (c >> 8 & 255) as f32 / 255.0, b: (c & 255) as f32 / 255.0, a: 1.0 } }
+fn at(x: f32, y: f32) -> Vector2 { Vector2 { x, y } }
+
+const GRAPH: D2D_RECT_F = D2D_RECT_F { left: 64.0, top: 144.0, right: 976.0, bottom: 432.0 };
+const SPAN: f32 = 14.0; // dB above and below the middle, a little more than the 12 dB range
+fn graph_x(f: f32) -> f32 { GRAPH.left + (f / 20.0).log10() / 3.0 * (GRAPH.right - GRAPH.left) }
+fn graph_y(db: f32) -> f32 { GRAPH.top + (0.5 - db.clamp(-SPAN, SPAN) / SPAN / 2.0) * (GRAPH.bottom - GRAPH.top) }
+/// Frequency and Q read best on a log scale.
+fn log_pos(v: f32, lo: f32, hi: f32) -> f32 { (v / lo).ln() / (hi / lo).ln() }
+fn log_val(p: f32, lo: f32, hi: f32) -> f32 { lo * (hi / lo).powf(p.clamp(0.0, 1.0)) }
+fn round_to(v: f32, step: f32) -> f32 { (v / step).round() * step }
+pub fn hz(f: f32) -> String { if f >= 1000.0 { format!("{:.2} kHz", f / 1000.0) } else { format!("{f:.0} Hz") } }
+fn db(v: f32) -> String { format!("{}{:.1} dB", if v > 0.04 { "+" } else if v < -0.04 { "\u{2212}" } else { "" }, v.abs()) }
+
+impl Gfx {
+    unsafe fn for_window(hwnd: HWND) -> Result<Self> { unsafe {
+        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let mut rc = RECT::default();
+        GetClientRect(hwnd, &mut rc)?;
+        let dpi = GetDpiForWindow(hwnd) as f32;
+        // software target: a third of the memory of a GPU one, and this window redraws little
+        let rt = factory.CreateHwndRenderTarget(
+            &D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_UNKNOWN }, dpiX: dpi, dpiY: dpi, ..Default::default() },
+            &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: D2D_SIZE_U { width: (rc.right - rc.left) as u32, height: (rc.bottom - rc.top) as u32 }, ..Default::default() })?;
+        Self::new(factory, rt.cast()?)
+    }}
+    unsafe fn new(factory: ID2D1Factory, rt: ID2D1RenderTarget) -> Result<Self> { unsafe {
+        let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let mut fonts = None;
+        dw.GetSystemFontCollection(&mut fonts, false)?;
+        let has = |name: &HSTRING| { let (mut i, mut ok) = (0, BOOL(0)); fonts.as_ref().is_some_and(|f| f.FindFamilyName(name, &mut i, &mut ok).is_ok()) && ok.as_bool() };
+        // Windows 10 lacks the first of each pair
+        let pick = |a: &str, b: &str| { let a = HSTRING::from(a); if has(&a) { a } else { HSTRING::from(b) } };
+        let (ui, mono, icons) = (pick("Segoe UI Variable Text", "Segoe UI"), pick("Cascadia Mono", "Consolas"), pick("Segoe Fluent Icons", "Segoe MDL2 Assets"));
+        let font = |family: &HSTRING, size, weight| -> Result<IDWriteTextFormat> {
+            let f = dw.CreateTextFormat(family, None::<&IDWriteFontCollection>, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &dw.CreateEllipsisTrimmingSign(&f)?)?;
+            Ok(f)
+        };
+        Ok(Self { title: font(&ui, 15.0, DWRITE_FONT_WEIGHT_MEDIUM)?, body: font(&ui, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?, small: font(&ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+            mono: font(&mono, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?, icon: font(&icons, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?, brush: rt.CreateSolidColorBrush(&rgb(0), None)?, factory, rt })
+    }}
+    fn ink(&self, c: u32) -> &ID2D1SolidColorBrush { unsafe { self.brush.SetColor(&rgb(c)); } &self.brush }
+    fn fill(&self, r: D2D_RECT_F, radius: f32, c: u32) { unsafe { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, self.ink(c)); } }
+    fn stroke(&self, r: D2D_RECT_F, radius: f32, c: u32, width: f32) { unsafe { self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, self.ink(c), width, None::<&ID2D1StrokeStyle>); } }
+    fn line(&self, a: Vector2, b: Vector2, c: u32) { unsafe { self.rt.DrawLine(a, b, self.ink(c), 1.0, None::<&ID2D1StrokeStyle>); } }
+    fn dot(&self, x: f32, y: f32, r: f32, c: u32) { unsafe { self.rt.FillEllipse(&D2D1_ELLIPSE { point: at(x, y), radiusX: r, radiusY: r }, self.ink(c)); } }
+    fn text(&self, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, c: u32, align: DWRITE_TEXT_ALIGNMENT) { unsafe {
+        let _ = f.SetTextAlignment(align);
+        let u: Vec<u16> = s.encode_utf16().collect();
+        self.rt.DrawText(&u, f, &r, self.ink(c), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }}
+    fn left(&self, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, c: u32) { self.text(s, f, r, c, DWRITE_TEXT_ALIGNMENT_LEADING) }
+    fn mid(&self, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, c: u32) { self.text(s, f, r, c, DWRITE_TEXT_ALIGNMENT_CENTER) }
+    fn right(&self, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, c: u32) { self.text(s, f, r, c, DWRITE_TEXT_ALIGNMENT_TRAILING) }
+    fn curve(&self, pts: impl Iterator<Item = Vector2>, c: u32, width: f32) -> Result<()> { unsafe {
+        let path = self.factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        for (i, p) in pts.enumerate() { if i == 0 { sink.BeginFigure(p, D2D1_FIGURE_BEGIN_HOLLOW) } else { sink.AddLine(p) } }
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close()?;
+        self.rt.DrawGeometry(&path, self.ink(c), width, None::<&ID2D1StrokeStyle>);
+        Ok(())
+    }}
+}
+
+/// What the window procedure must do after the borrow of `Ui` ends.
+pub enum After { Nothing, AppMenu(usize) }
+
+impl Ui {
+    pub fn new(app: App) -> Self { Self { app, page: Page::Mixer, channel: 0, point: 0, gfx: None, occluded: false, hots: vec![], hover: None, held: None, focus: None, picked: [None; FIELDS.len()] } }
+    pub fn drop_gfx(&mut self) { self.gfx = None; }
+    /// Direct2D shows nothing while the display sleeps. True once when the window can be seen again.
+    pub fn revealed(&mut self) -> bool {
+        let hidden = self.gfx.as_ref().and_then(|g| g.rt.cast::<ID2D1HwndRenderTarget>().ok()).is_some_and(|t| unsafe { t.CheckWindowState() } == D2D1_WINDOW_STATE_OCCLUDED);
+        std::mem::replace(&mut self.occluded, hidden) && !hidden
+    }
+
+    pub fn paint(&mut self, hwnd: HWND) {
+        if self.gfx.is_none() {
+            self.gfx = unsafe { Gfx::for_window(hwnd) }.inspect_err(|_e| {
+                #[cfg(debug_assertions)]
+                eprintln!("drawing: {_e}");
+            }).ok();
+        }
+        let Some(g) = self.gfx.take() else { return };
+        self.hots.clear();
+        unsafe { g.rt.BeginDraw(); g.rt.Clear(Some(&rgb(BG))); }
+        self.header(&g);
+        match self.page {
+            Page::Mixer => self.mixer(&g),
+            Page::Equalizer => self.equalizer(&g),
+            Page::Headset => self.headset(&g),
+            Page::Settings => self.settings(&g),
+        }
+        if let Some(h) = self.focus.and_then(|f| self.hots.iter().find(|h| h.act == f)) {
+            g.stroke(rect(h.r.left - 2.0, h.r.top - 2.0, h.r.right - h.r.left + 4.0, h.r.bottom - h.r.top + 4.0), 10.0, TEXT, 1.5);
+        }
+        // a lost target is rebuilt on the next paint
+        match unsafe { g.rt.EndDraw(None, None) } {
+            Ok(()) => self.gfx = Some(g),
+            Err(_e) => {
+                #[cfg(debug_assertions)]
+                eprintln!("drawing: {_e}");
+            }
+        }
+    }
+
+    fn hot(&mut self, r: D2D_RECT_F, act: Act, drag: Drag) -> bool { self.hots.push(Hot { r, act, drag }); self.hover == Some(act) || self.held.is_some_and(|h| h.act == act) }
+
+    // ---- shared controls ----
+
+    fn button(&mut self, g: &Gfx, r: D2D_RECT_F, label: &str, act: Act, on: bool) {
+        let over = self.hot(r, act, Drag::Click);
+        g.fill(r, 8.0, if on { ACCENT } else if over { LINE } else { RAISED });
+        g.mid(label, &g.small, r, if on { ON_ACCENT } else { TEXT });
+    }
+
+    fn switch(&mut self, g: &Gfx, x: f32, y: f32, act: Act, on: bool) {
+        let r = rect(x, y, 40.0, 24.0);
+        let over = self.hot(r, act, Drag::Click);
+        g.fill(r, 12.0, if on { ACCENT } else if over { LINE } else { RAISED });
+        g.dot(if on { x + 28.0 } else { x + 12.0 }, y + 12.0, 8.0, if on { ON_ACCENT } else { SECOND });
+    }
+
+    /// `from` is where the fill starts: 0 for amounts, 0.5 for plus/minus controls.
+    fn slider(&mut self, g: &Gfx, x: f32, y: f32, w: f32, act: Act, from: f32) {
+        let over = self.hot(rect(x - 8.0, y - 12.0, w + 16.0, 24.0), act, Drag::Across);
+        let p = self.value(act).clamp(0.0, 1.0);
+        g.fill(rect(x, y - 2.0, w, 4.0), 2.0, LINE);
+        let (a, b) = (p.min(from), p.max(from));
+        if b - a > 0.002 { g.fill(rect(x + a * w, y - 2.0, (b - a) * w, 4.0), 2.0, ACCENT); }
+        g.dot(x + p * w, y, if over { 8.0 } else { 7.0 }, TEXT);
+    }
+
+    fn segments(&mut self, g: &Gfx, r: D2D_RECT_F, options: &[&str], selected: usize, act: impl Fn(usize) -> Act) {
+        g.fill(r, 8.0, RAISED);
+        let w = (r.right - r.left - 4.0) / options.len() as f32;
+        for (i, o) in options.iter().enumerate() {
+            let cell = rect(r.left + 2.0 + w * i as f32, r.top + 2.0, w, r.bottom - r.top - 4.0);
+            let over = self.hot(cell, act(i), Drag::Click);
+            if i == selected { g.fill(cell, 6.0, ACCENT); } else if over { g.fill(cell, 6.0, LINE); }
+            g.mid(o, &g.small, cell, if i == selected { ON_ACCENT } else { TEXT });
+        }
+    }
+
+    // ---- header: navigation and the base station's screen ----
+
+    fn header(&mut self, g: &Gfx) {
+        let mut x = 24.0;
+        for (page, name) in PAGES {
+            let w = 24.0 + name.len() as f32 * 7.6;
+            let r = rect(x, 20.0, w, 36.0);
+            let over = self.hot(r, Act::Page(page), Drag::Click);
+            if self.page == page { g.fill(r, 8.0, RAISED); }
+            g.mid(name, &g.title, r, if self.page == page || over { TEXT } else { MUTED });
+            x += w + 4.0;
+        }
+        let h = self.app.head;
+        let r = rect(568.0, 16.0, 408.0, 44.0);
+        g.fill(r, 8.0, 0);
+        g.stroke(r, 8.0, LINE, 1.0);
+        if !h.present { g.mid("BASE STATION NOT FOUND", &g.mono, r, SECOND); return; }
+        let cells = |x: f32, n: u8| for i in 0..8 { g.fill(rect(x + i as f32 * 7.0, 32.0, 5.0, 12.0), 1.0, if i < n { if n <= 1 { WARN } else { TEXT } } else { LINE }); };
+        match h.percent() {
+            Some(_) => { g.left("\u{E7F6}", &g.icon, rect(584.0, 16.0, 24.0, 44.0), TEXT); cells(608.0, h.battery); if h.power == Power::Charging { g.left("\u{E945}", &g.icon, rect(664.0, 16.0, 18.0, 44.0), ACCENT); } }
+            None => g.left("HEADSET OFF", &g.mono, rect(584.0, 16.0, 104.0, 44.0), SECOND),
+        }
+        g.left("SPARE", &g.mono, rect(684.0, 16.0, 44.0, 44.0), SECOND);
+        cells(728.0, h.spare);
+        // the wheel counts down from 0; its unit is not documented, so none is shown
+        g.left(&format!("VOL {}", if h.volume == 0 { "MAX".into() } else { format!("\u{2212}{}", h.volume) }), &g.mono, rect(800.0, 16.0, 72.0, 44.0), TEXT);
+        g.left(["ANC OFF", "TRANSP", "ANC ON"][h.anc.min(2) as usize], &g.mono, rect(874.0, 16.0, 64.0, 44.0), TEXT);
+        g.mid(if h.mic_muted { "\u{F781}" } else { "\u{E720}" }, &g.icon, rect(940.0, 16.0, 28.0, 44.0), if h.mic_muted { WARN } else { TEXT });
+    }
+
+    /// Explains why sound or controls are not ours yet. Returns true if it drew.
+    fn notice(&mut self, g: &Gfx, y: f32) -> bool {
+        let (text, gg) = if self.app.gg { ("SteelSeries GG is running and controls the headset. Close it to use this app", true) }
+            else if self.app.devs.is_none() { ("Waiting for the headset and the Sonar virtual devices", false) } else { return false };
+        g.fill(rect(24.0, y, 952.0, 48.0), 10.0, CARD);
+        g.left(text, &g.body, rect(44.0, y, 700.0, 48.0), TEXT);
+        if gg { self.button(g, rect(856.0, y + 8.0, 104.0, 32.0), "Close GG", Act::CloseGg, true); }
+        true
+    }
+
+    // ---- pages ----
+
+    fn mixer(&mut self, g: &Gfx) {
+        const ICONS: [&str; 6] = ["\u{E9E9}", "\u{E7FC}", "\u{E8BD}", "\u{E8D6}", "\u{E71D}", "\u{E720}"];
+        for (n, icon) in ICONS.iter().enumerate() {
+            let slot = n.wrapping_sub(1); // 0..=3 channels, 4 mic; the first strip is the master
+            let x = 24.0 + n as f32 * 160.0;
+            let card = rect(x, 80.0, 152.0, 464.0);
+            g.fill(card, 14.0, CARD);
+            g.left(icon, &g.icon, rect(x + 16.0, 88.0, 24.0, 40.0), SECOND);
+            g.left(if n == 0 { "Master" } else { NAMES[slot] }, &g.title, rect(x + 44.0, 88.0, 100.0, 40.0), TEXT);
+
+            let (top, len) = (148.0, 196.0);
+            let act = if n == 0 { Act::Master } else { Act::Fader(slot) };
+            let over = self.hot(rect(x + 44.0, top - 12.0, 64.0, len + 24.0), act, Drag::Up);
+            let v = self.value(act).clamp(0.0, 1.0);
+            let muted = if n == 0 { (0..4).all(|c| self.app.mute[c]) } else { self.app.mute[slot] };
+            for i in 0..=4 { let y = top + len * i as f32 / 4.0; g.line(at(x + 52.0, y), at(x + 60.0, y), LINE); }
+            g.fill(rect(x + 74.0, top, 4.0, len), 2.0, LINE);
+            let y = top + (1.0 - v) * len;
+            // live level, on a 60 dB scale, up the track
+            let peak = if n == 0 { self.app.peaks[..4].iter().fold(0f32, |m, p| m.max(*p)) } else { self.app.peaks[slot] };
+            let lit = ((20.0 * peak.max(1e-4).log10() + 60.0) / 60.0).clamp(0.0, 1.0) * len;
+            g.fill(rect(x + 92.0, top, 4.0, len), 2.0, RAISED);
+            if lit > 1.0 { g.fill(rect(x + 92.0, top + len - lit, 4.0, lit), 2.0, ACCENT); }
+            let cap = rect(x + 62.0, y - 9.0, 28.0, 18.0);
+            g.fill(cap, 5.0, if over { TEXT } else { 0xd2d2d6 });
+            g.line(at(x + 68.0, y), at(x + 84.0, y), MUTED);
+
+            g.mid(&format!("{:.0}%", v * 100.0), &g.mono, rect(x, 356.0, 152.0, 24.0), if muted { MUTED } else { TEXT });
+            if n > 0 {
+                let r = rect(x + 56.0, 384.0, 40.0, 32.0);
+                let over = self.hot(r, Act::Mute(slot), Drag::Click);
+                g.fill(r, 8.0, if over { LINE } else { RAISED });
+                g.mid(if slot == MIC { if muted { "\u{F781}" } else { "\u{E720}" } } else if muted { "\u{E74F}" } else { "\u{E767}" }, &g.icon, r, if muted { WARN } else { TEXT });
+            }
+            g.line(at(x + 16.0, 432.0), at(x + 136.0, 432.0), LINE);
+            match n {
+                0 => {
+                    g.left("Headset volume", &g.small, rect(x + 16.0, 440.0, 120.0, 20.0), MUTED);
+                    g.left(&format!("{:.0}%", self.app.vol[HEADSET] * 100.0), &g.mono, rect(x + 16.0, 460.0, 60.0, 24.0), TEXT);
+                    let label = if self.app.cfg.lock_volume { "Locked at 100%" } else { "Lock at 100%" };
+                    self.button(g, rect(x + 16.0, 496.0, 120.0, 32.0), label, Act::Lock, self.app.cfg.lock_volume);
+                }
+                5 => g.left(if self.app.peaks[MIC] > 0.0 { "In use" } else { "Not in use" }, &g.small, rect(x + 16.0, 440.0, 120.0, 20.0), MUTED),
+                _ => {
+                    let list: Vec<(usize, String)> = self.app.apps.iter().enumerate().filter(|a| a.1.device == slot).map(|(i, a)| (i, a.name.clone())).collect();
+                    if list.is_empty() { g.left("No apps", &g.small, rect(x + 16.0, 440.0, 120.0, 20.0), MUTED); }
+                    for (row, (i, name)) in list.iter().take(3).enumerate() {
+                        let r = rect(x + 8.0, 438.0 + row as f32 * 32.0, 136.0, 28.0);
+                        if self.hot(r, Act::App(*i), Drag::Click) { g.fill(r, 6.0, RAISED); }
+                        g.left(name, &g.small, rect(x + 16.0, r.top, 100.0, 28.0), TEXT);
+                        g.right("\u{E712}", &g.icon, rect(x + 112.0, r.top, 24.0, 28.0), MUTED);
+                    }
+                }
+            }
+        }
+        if self.notice(g, 560.0) { return; }
+        g.fill(rect(24.0, 560.0, 952.0, 80.0), 14.0, CARD);
+        g.left("ChatMix", &g.title, rect(44.0, 560.0, 100.0, 80.0), TEXT);
+        g.right("Game", &g.body, rect(140.0, 560.0, 60.0, 80.0), SECOND);
+        self.slider(g, 224.0, 600.0, 440.0, Act::ChatMix, 0.5);
+        g.left("Chat", &g.body, rect(688.0, 560.0, 60.0, 80.0), SECOND);
+        g.right(if self.app.running() { "Playing to Arctis Nova Pro" } else { "Starting" }, &g.small, rect(760.0, 560.0, 196.0, 80.0), MUTED);
+    }
+
+    fn equalizer(&mut self, g: &Gfx) {
+        self.segments(g, rect(24.0, 88.0, 400.0, 36.0), &NAMES, self.channel, Act::Channel);
+        let e = self.app.cfg.eq[self.channel].clone();
+        self.button(g, rect(716.0, 90.0, 72.0, 32.0), "Flat", Act::Flat, false);
+        self.button(g, rect(796.0, 90.0, 120.0, 32.0), "Nova Pro tuning", Act::Tuned, false);
+        self.switch(g, 936.0, 94.0, Act::EqOn, e.on);
+
+        g.fill(GRAPH, 12.0, CARD);
+        for d in [-12.0, -6.0, 0.0, 6.0, 12.0] {
+            g.line(at(GRAPH.left, graph_y(d)), at(GRAPH.right, graph_y(d)), if d == 0.0 { MUTED } else { LINE });
+            g.right(&format!("{}{:.0}", if d > 0.0 { "+" } else if d < 0.0 { "\u{2212}" } else { "" }, d.abs()), &g.mono, rect(16.0, graph_y(d) - 10.0, 38.0, 20.0), MUTED);
+        }
+        for f in [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0] {
+            let x = graph_x(f);
+            g.line(at(x, GRAPH.top), at(x, GRAPH.bottom), RAISED);
+            g.mid(&if f >= 1000.0 { format!("{}k", f / 1000.0) } else { f.to_string() }, &g.mono, rect(x - 24.0, GRAPH.bottom + 2.0, 48.0, 20.0), MUTED);
+        }
+        self.hot(GRAPH, Act::Point(usize::MAX), Drag::Graph);
+        let shape = |coefs: Vec<Coef>| (0..=456).map(move |i| { let x = GRAPH.left + i as f32 * 2.0; let f = 20.0 * 1000f64.powf(i as f64 / 456.0); at(x, graph_y(total_db(&coefs, f) as f32)) });
+        if e.on && let Some(b) = e.bands.get(self.point).filter(|b| b.on) { let _ = g.curve(shape(vec![b.coef()]), MUTED, 1.0); }
+        let all: Vec<Coef> = e.bands.iter().copied().chain(tone_bands(e.tone)).filter(|b| b.on).map(|b| b.coef()).collect();
+        let _ = g.curve(shape(all), if e.on { ACCENT } else { MUTED }, 2.5);
+        for (i, b) in e.bands.iter().enumerate() {
+            let (x, y) = (graph_x(b.freq), graph_y(b.gain));
+            let me = i == self.point;
+            let over = self.hot(rect(x - 12.0, y - 12.0, 24.0, 24.0), Act::Point(i), Drag::Graph);
+            g.dot(x, y, if me || over { 11.0 } else { 9.0 }, if me { ACCENT } else { TEXT });
+            g.mid(&(i + 1).to_string(), &g.small, rect(x - 12.0, y - 11.0, 24.0, 20.0), ON_ACCENT);
+            if !b.on { g.line(at(x - 9.0, y + 9.0), at(x + 9.0, y - 9.0), WARN); }
+        }
+
+        // the selected point
+        let b = e.bands[self.point];
+        g.fill(rect(24.0, 464.0, 952.0, 64.0), 12.0, CARD);
+        g.left(&format!("Point {}", self.point + 1), &g.title, rect(44.0, 464.0, 72.0, 64.0), TEXT);
+        self.switch(g, 116.0, 484.0, Act::PointOn, b.on);
+        self.button(g, rect(172.0, 480.0, 96.0, 32.0), kind_name(b.kind), Act::PointKind, false);
+        for (i, (act, name, val, from)) in [(Act::Freq, "Frequency", hz(b.freq), 0.0), (Act::Gain, "Gain", db(b.gain), 0.5), (Act::Q, "Q", format!("{:.2}", b.q), 0.0)].into_iter().enumerate() {
+            self.labelled(g, 300.0 + i as f32 * 224.0, 464.0, 196.0, act, name, &val, from);
+        }
+        // the whole channel
+        g.fill(rect(24.0, 540.0, 952.0, 100.0), 12.0, CARD);
+        let level = if e.level == 0.0 { "Off".into() } else { format!("{:.0}%", e.level * 100.0) };
+        for (i, (act, name, val, from)) in [(Act::Tone(0), "Bass", db(e.tone[0]), 0.5), (Act::Tone(1), "Voice", db(e.tone[1]), 0.5), (Act::Tone(2), "Treble", db(e.tone[2]), 0.5),
+            (Act::Boost, "Volume boost", db(e.boost), 0.0), (Act::Level, "Smart volume", level, 0.0)].into_iter().enumerate() {
+            self.labelled(g, 44.0 + i as f32 * 184.0, 558.0, 160.0, act, name, &val, from);
+        }
+    }
+
+    fn labelled(&mut self, g: &Gfx, x: f32, y: f32, w: f32, act: Act, name: &str, val: &str, from: f32) {
+        g.left(name, &g.small, rect(x, y + 8.0, w, 20.0), SECOND);
+        g.right(val, &g.mono, rect(x, y + 8.0, w, 20.0), TEXT);
+        self.slider(g, x, y + 44.0, w, act, from);
+    }
+
+    fn field(&self, i: usize) -> u8 {
+        let real = (FIELDS[i].get)(&self.app.head);
+        self.picked[i].filter(|p| p.1.elapsed().as_secs() < 3).map_or(real, |p| p.0)
+    }
+
+    fn headset(&mut self, g: &Gfx) {
+        let top = if self.notice(g, 592.0) || !self.app.head.present { 0.0 } else { 1.0 };
+        for (i, f) in FIELDS.iter().enumerate() {
+            let (x, row) = (24.0 + (i / 7) as f32 * 484.0, (i % 7) as f32);
+            if row == 0.0 { g.fill(rect(x, 80.0, 468.0, 500.0), 14.0, CARD); g.left(f.group, &g.title, rect(x + 20.0, 88.0, 200.0, 40.0), TEXT); }
+            let y = 136.0 + row * 62.0;
+            let v = self.field(i);
+            g.left(f.label, &g.body, rect(x + 20.0, y, 160.0, 36.0), if top == 0.0 { MUTED } else { SECOND });
+            if top == 0.0 { g.right("\u{2013}", &g.mono, rect(x + 180.0, y, 268.0, 36.0), MUTED); continue; }
+            if f.options.is_empty() {
+                self.slider(g, x + 188.0, y + 18.0, 216.0, Act::FieldSlide(i), 0.0);
+                g.right(&v.to_string(), &g.mono, rect(x + 412.0, y, 36.0, 36.0), TEXT);
+            } else { self.segments(g, rect(x + 180.0, y, 268.0, 36.0), f.options, v as usize, |n| Act::Field(i, n as u8)); }
+        }
+        if top == 1.0 { g.left("Changes apply at once and are saved on the headset", &g.small, rect(24.0, 592.0, 600.0, 32.0), MUTED); }
+    }
+
+    fn settings(&mut self, g: &Gfx) {
+        let rows = [(Act::Autostart, "Start with Windows", "Opens in the tray when you sign in", self.app.autostart),
+            (Act::ReplaceGg, "Replace SteelSeries GG", "Closes GG whenever this app starts, so only one of them controls the headset", self.app.cfg.replace_gg),
+            (Act::Lock, "Lock volume at 100%", "Undoes changes from volume keys and other programs. The faders here and the headset wheel still work", self.app.cfg.lock_volume)];
+        g.fill(rect(24.0, 80.0, 952.0, 240.0), 14.0, CARD);
+        for (i, (act, title, help, on)) in rows.into_iter().enumerate() {
+            let y = 80.0 + i as f32 * 80.0;
+            if i > 0 { g.line(at(44.0, y), at(956.0, y), LINE); }
+            g.left(title, &g.title, rect(44.0, y + 16.0, 700.0, 24.0), TEXT);
+            g.left(help, &g.small, rect(44.0, y + 42.0, 760.0, 20.0), MUTED);
+            self.switch(g, 916.0, y + 28.0, act, on);
+        }
+        g.left(&format!("Arctis {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 336.0, 400.0, 20.0), MUTED);
+        g.left("Not affiliated with SteelSeries", &g.small, rect(24.0, 356.0, 400.0, 20.0), MUTED);
+        self.notice(g, 592.0);
+    }
+
+    // ---- values ----
+
+    /// Slider position 0..1.
+    fn value(&self, act: Act) -> f32 {
+        let e = &self.app.cfg.eq[self.channel];
+        let b = &e.bands[self.point];
+        let sym = |v: f32| (v + 12.0) / 24.0;
+        match act {
+            Act::Fader(c) => self.app.vol[c],
+            Act::Master => self.app.master(),
+            Act::ChatMix => (self.app.cfg.chatmix + 1.0) / 2.0,
+            Act::Freq => log_pos(b.freq, 20.0, 20_000.0),
+            Act::Gain => sym(b.gain),
+            Act::Q => log_pos(b.q, 0.5, 10.0),
+            Act::Tone(i) => sym(e.tone[i]),
+            Act::Boost => e.boost / 12.0,
+            Act::Level => e.level,
+            Act::FieldSlide(i) => (self.field(i).max(1) - 1) as f32 / 9.0,
+            _ => 0.0,
+        }
+    }
+
+    fn set_value(&mut self, act: Act, p: f32) {
+        let p = p.clamp(0.0, 1.0);
+        // plus/minus sliders catch at zero
+        let sym = |p: f32| { let v = round_to(p * 24.0 - 12.0, 0.1); if v.abs() < 0.25 { 0.0 } else { v } };
+        let (ch, pt) = (self.channel, self.point);
+        let e = &mut self.app.cfg.eq[ch];
+        match act {
+            Act::Fader(c) => return self.app.set_volume(c, round_to(p, 0.01)),
+            Act::Master if self.app.cfg.lock_volume => return,
+            Act::Master => return self.app.set_master(round_to(p, 0.01)),
+            Act::ChatMix => { let v = p * 2.0 - 1.0; self.app.cfg.chatmix = if v.abs() < 0.03 { 0.0 } else { round_to(v, 0.01) } }
+            Act::Freq => e.bands[pt].freq = log_val(p, 20.0, 20_000.0).round(),
+            Act::Gain => e.bands[pt].gain = sym(p),
+            Act::Q => e.bands[pt].q = round_to(log_val(p, 0.5, 10.0), 0.01),
+            Act::Tone(i) => e.tone[i] = sym(p),
+            Act::Boost => e.boost = round_to(p * 12.0, 0.1),
+            Act::Level => e.level = round_to(p, 0.01),
+            Act::FieldSlide(i) => return self.pick(i, (p * 9.0).round() as u8 + 1),
+            _ => return,
+        }
+        self.app.apply();
+    }
+
+    fn pick(&mut self, i: usize, v: u8) {
+        if self.app.gg || self.field(i) == v { return; }
+        self.picked[i] = Some((v, std::time::Instant::now()));
+        if let Some(h) = &self.app.headset { h.set((FIELDS[i].set)(v)); }
+    }
+
+    fn click(&mut self, act: Act) -> After {
+        let ch = self.channel;
+        let pt = self.point;
+        let e = &mut self.app.cfg.eq[ch];
+        match act {
+            Act::Page(p) => { self.page = p; return After::Nothing }
+            Act::Channel(c) => { self.channel = c; return After::Nothing }
+            Act::Mute(c) => { self.app.toggle_mute(c); return After::Nothing }
+            Act::App(i) => return After::AppMenu(i),
+            Act::Lock => { self.app.toggle_lock(); return After::Nothing }
+            Act::Field(i, v) => { self.pick(i, v); return After::Nothing }
+            Act::CloseGg => { self.app.close_gg(); return After::Nothing }
+            Act::ReplaceGg => { self.app.cfg.replace_gg ^= true; return After::Nothing }
+            Act::Autostart => { let on = !self.app.autostart; self.app.set_autostart(on); return After::Nothing }
+            Act::EqOn => e.on ^= true,
+            Act::PointOn => e.bands[pt].on ^= true,
+            Act::PointKind => { let k = [Kind::Peak, Kind::LowShelf, Kind::HighShelf, Kind::LowPass, Kind::HighPass, Kind::Notch]; let i = k.iter().position(|x| *x == e.bands[pt].kind).unwrap_or(0); e.bands[pt].kind = k[(i + 1) % k.len()]; }
+            Act::Flat => *e = Eq { boost: e.boost, level: e.level, ..Eq::flat() },
+            Act::Tuned => *e = Eq { boost: e.boost, level: e.level, ..Eq::tuned(if ch == 2 { 3.0 } else { 2.0 }) },
+            _ => return After::Nothing,
+        }
+        self.app.apply();
+        After::Nothing
+    }
+
+    // ---- input ----
+
+    fn find(&self, x: f32, y: f32) -> Option<Hot> { self.hots.iter().rev().find(|h| inside(&h.r, x, y)).copied() }
+
+    fn drag_to(&mut self, h: Hot, x: f32, y: f32) {
+        match h.drag {
+            Drag::Click => {}
+            Drag::Across => self.set_value(h.act, (x - h.r.left - 8.0) / (h.r.right - h.r.left - 16.0)),
+            Drag::Up => self.set_value(h.act, 1.0 - (y - h.r.top - 12.0) / (h.r.bottom - h.r.top - 24.0)),
+            Drag::Graph => {
+                self.set_value(Act::Freq, (x - GRAPH.left) / (GRAPH.right - GRAPH.left));
+                let gain = (0.5 - (y - GRAPH.top) / (GRAPH.bottom - GRAPH.top)) * 2.0 * SPAN;
+                self.set_value(Act::Gain, (gain + 12.0) / 24.0);
+            }
+        }
+    }
+
+    pub fn down(&mut self, x: f32, y: f32) -> After {
+        self.focus = None;
+        let Some(h) = self.find(x, y) else { return After::Nothing };
+        if let Act::Point(i) = h.act {
+            if i == usize::MAX { return After::Nothing; } // empty graph area
+            self.point = i; // the point moves only once the mouse does
+        } else if h.drag != Drag::Click { self.drag_to(h, x, y); }
+        self.held = Some(h);
+        After::Nothing
+    }
+    /// Returns true when the window should repaint.
+    pub fn moved(&mut self, x: f32, y: f32) -> bool {
+        if let Some(h) = self.held { if h.drag != Drag::Click { self.drag_to(h, x, y); return true; } }
+        let over = self.find(x, y).map(|h| h.act);
+        std::mem::replace(&mut self.hover, over) != over
+    }
+    pub fn up(&mut self, x: f32, y: f32) -> After {
+        match self.held.take() {
+            Some(h) if h.drag == Drag::Click && inside(&h.r, x, y) => self.click(h.act),
+            _ => After::Nothing,
+        }
+    }
+    pub fn leave(&mut self) { self.hover = None; }
+    /// Double-click puts a control back to its neutral value.
+    pub fn reset_at(&mut self, x: f32, y: f32) {
+        match self.find(x, y).map(|h| h.act) {
+            Some(a @ (Act::ChatMix | Act::Gain | Act::Tone(_))) => self.set_value(a, 0.5),
+            Some(a @ (Act::Boost | Act::Level)) => self.set_value(a, 0.0),
+            Some(Act::Point(i)) if i != usize::MAX => { self.point = i; self.set_value(Act::Gain, 0.5) }
+            _ => { self.down(x, y); }
+        }
+    }
+    pub fn wheel(&mut self, x: f32, y: f32, clicks: f32) {
+        match self.find(x, y) {
+            Some(Hot { act: Act::Point(i), .. }) if i != usize::MAX => { self.point = i; let q = self.value(Act::Q); self.set_value(Act::Q, q + clicks * 0.04) }
+            Some(h) if matches!(h.drag, Drag::Across | Drag::Up) => { let step = if matches!(h.act, Act::FieldSlide(_)) { 1.0 / 9.0 } else { 0.02 }; let v = self.value(h.act); self.set_value(h.act, v + clicks * step) }
+            _ => {}
+        }
+    }
+    /// Tab moves, Space or Enter presses, arrows change the focused control.
+    pub fn key(&mut self, key: u16, shift: bool) -> After {
+        const TAB: u16 = 9;
+        let stops: Vec<Hot> = self.hots.iter().filter(|h| h.act != Act::Point(usize::MAX)).copied().collect();
+        if stops.is_empty() { return After::Nothing; }
+        let now = self.focus.and_then(|f| stops.iter().position(|h| h.act == f));
+        if key == TAB {
+            let n = stops.len();
+            let next = match (now, shift) { (None, false) => 0, (None, true) => n - 1, (Some(i), false) => (i + 1) % n, (Some(i), true) => (i + n - 1) % n };
+            self.focus = Some(stops[next].act);
+            if let Act::Point(i) = stops[next].act { self.point = i; }
+            return After::Nothing;
+        }
+        let Some(h) = now.map(|i| stops[i]) else { return After::Nothing };
+        let step = if matches!(h.act, Act::FieldSlide(_)) { 1.0 / 9.0 } else { 0.02 };
+        let (dx, dy) = match key { 0x25 => (-1.0, 0.0), 0x27 => (1.0, 0.0), 0x26 => (0.0, 1.0), 0x28 => (0.0, -1.0), 0x20 | 0x0d if h.drag == Drag::Click => return self.click(h.act), _ => return After::Nothing };
+        if h.drag == Drag::Graph {
+            let (f, gain) = (self.value(Act::Freq), self.value(Act::Gain));
+            if dx != 0.0 { self.set_value(Act::Freq, f + dx * 0.01); } else { self.set_value(Act::Gain, gain + dy * 0.5 / 24.0); }
+        } else if h.drag != Drag::Click { let v = self.value(h.act); self.set_value(h.act, v + (dx + dy) * step); }
+        After::Nothing
+    }
+}
+
+fn kind_name(k: Kind) -> &'static str { match k { Kind::Peak => "Peak", Kind::LowShelf => "Low shelf", Kind::HighShelf => "High shelf", Kind::LowPass => "Low pass", Kind::HighPass => "High pass", Kind::Notch => "Notch" } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route;
+    use windows::Win32::Graphics::Gdi::*;
+
+    fn demo() -> Ui {
+        let mut app = App::demo();
+        app.head = State { present: true, power: Power::On, battery: 7, spare: 8, anc: 2, transparency: 4, auto_off: 6, mic_led: 10, radio: 1, volume: 10, gain: 2,
+            mic_volume: 10, output: 1, chatmix: [100, 100], oled_dim: 1, oled_brightness: 5, ..Default::default() };
+        app.vol = [0.85, 1.0, 0.7, 1.0, 1.0, 1.0];
+        app.peaks = [0.32, 0.06, 0.2, 0.0, 0.0];
+        app.apps = [("Discord", 1), ("Spotify", 2), ("brave", 2)].map(|(n, d)| route::App { pid: 1, name: n.into(), device: d }).to_vec();
+        Ui::new(app)
+    }
+
+    /// Draws one page off screen at 1.5x and returns 0x00RRGGBB pixels.
+    fn draw(ui: &mut Ui) -> (usize, usize, Vec<u32>) { unsafe {
+        let (w, h) = ((SIZE.0 * 1.5) as i32, (SIZE.1 * 1.5) as i32);
+        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+        let rt = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 144.0, dpiY: 144.0, ..Default::default() }).unwrap();
+        let dc = CreateCompatibleDC(None);
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+        SelectObject(dc, bmp.into());
+        rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h }).unwrap();
+        ui.gfx = Some(Gfx::new(factory, rt.cast().unwrap()).unwrap());
+        ui.paint(HWND::default());
+        assert!(ui.gfx.take().is_some(), "drawing failed");
+        let _ = GdiFlush();
+        let px = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).iter().map(|p| p & 0xffffff).collect();
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(bmp.into());
+        (w as usize, h as usize, px)
+    }}
+
+    /// Set ARCTIS_SHOTS to a folder to keep the pictures (used for the README).
+    #[test]
+    fn every_page_draws_and_keeps_its_controls_inside_the_window() {
+        let mut ui = demo();
+        for (page, name) in PAGES {
+            ui.page = page;
+            let (w, h, px) = draw(&mut ui);
+            assert!(px.iter().filter(|p| **p == TEXT).count() > 200, "{name} has no text");
+            for a in &ui.hots {
+                assert!(a.r.left >= 0.0 && a.r.top >= 0.0 && a.r.right <= SIZE.0 && a.r.bottom <= SIZE.1, "{name}: {:?} leaves the window", a.act);
+                assert!(a.r.right - a.r.left >= 24.0 && a.r.bottom - a.r.top >= 24.0, "{name}: {:?} is too small to hit", a.act);
+                let sits_on_graph = |x: &Hot| x.drag == Drag::Graph;
+                for b in &ui.hots {
+                    let apart = a.r.right - b.r.left < 0.01 || b.r.right - a.r.left < 0.01 || a.r.bottom - b.r.top < 0.01 || b.r.bottom - a.r.top < 0.01;
+                    assert!(a.act == b.act || apart || (sits_on_graph(a) && sits_on_graph(b)), "{name}: {:?} overlaps {:?}", a.act, b.act);
+                }
+            }
+            if let Some(dir) = std::env::var_os("ARCTIS_SHOTS") {
+                let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+                out.extend(px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                std::fs::write(std::path::Path::new(&dir).join(format!("{}.ppm", name.to_lowercase())), out).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn controls_change_the_settings_they_show() {
+        let mut ui = demo();
+        ui.page = Page::Equalizer;
+        draw(&mut ui);
+        // drag point 3 to 2 kHz, -6 dB
+        let b = ui.app.cfg.eq[0].bands[2];
+        ui.down(graph_x(b.freq), graph_y(b.gain));
+        assert_eq!(ui.app.cfg.eq[0].bands[2], b, "a plain press must not move the point");
+        ui.moved(graph_x(2000.0), graph_y(-6.0));
+        ui.up(graph_x(2000.0), graph_y(-6.0));
+        let b = ui.app.cfg.eq[0].bands[2];
+        assert!((b.freq - 2000.0).abs() < 5.0 && (b.gain + 6.0).abs() < 0.06, "{b:?}");
+        assert_eq!(ui.app.cfg.eq[2], Eq::tuned(3.0), "other channels stay as they were");
+        // outside the graph the values stop at their limits
+        draw(&mut ui);
+        ui.down(graph_x(b.freq), graph_y(b.gain));
+        ui.moved(5000.0, -5000.0);
+        ui.up(0.0, 0.0);
+        assert_eq!((ui.app.cfg.eq[0].bands[2].freq, ui.app.cfg.eq[0].bands[2].gain), (20_000.0, 12.0));
+
+        ui.page = Page::Mixer;
+        ui.app.vol = [0.8, 0.4, 0.8, 0.8, 1.0, 1.0];
+        ui.app.set_master(0.4);
+        assert!((ui.app.vol[0] - 0.4).abs() < 1e-6 && (ui.app.vol[1] - 0.2).abs() < 1e-6 && ui.app.vol[4] == 1.0, "master keeps the balance and leaves the mic alone");
+        draw(&mut ui);
+        let lock = ui.hots.iter().find(|h| h.act == Act::Lock).unwrap().r;
+        ui.down(lock.left + 5.0, lock.top + 5.0);
+        ui.up(lock.left + 5.0, lock.top + 5.0);
+        assert_eq!(ui.app.vol[..2], [1.0, 0.5], "locking lifts the mix to 100 % and keeps the balance");
+        ui.app.outside_change(0, 0.3);
+        assert_eq!(ui.app.vol[0], 1.0, "a volume key must not stick");
+        ui.app.set_volume(1, 0.2);
+        ui.app.outside_change(2, 1.0);
+        assert_eq!(ui.app.vol[1], 0.2, "our own faders still work");
+        ui.app.toggle_lock();
+        ui.app.outside_change(0, 0.3);
+        assert_eq!(ui.app.vol[0], 0.3, "unlocked means unlocked");
+    }
+
+    #[test]
+    fn keyboard_reaches_and_moves_every_slider() {
+        let mut ui = demo();
+        draw(&mut ui);
+        for _ in 0..ui.hots.len() {
+            ui.key(9, false);
+            if ui.focus == Some(Act::ChatMix) { break; }
+        }
+        assert_eq!(ui.focus, Some(Act::ChatMix));
+        ui.key(0x27, false);
+        assert!(ui.app.cfg.chatmix > 0.0);
+    }
+}
