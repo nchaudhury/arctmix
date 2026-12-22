@@ -601,14 +601,18 @@ impl Ui {
             let ceiling = if master || mic { 1.0 } else { self.app.cfg.master };
             g.fill(rect(x + 74.0, top + (1.0 - ceiling) * len, 4.0, ceiling * len), 2.0, LINE);
             let y = top + (1.0 - v) * len;
-            // live level, on a 60 dB scale; the microphone goes straight to programs, so it has none
-            if !mic {
-                let peak = if master { self.app.peaks.iter().fold(0f32, |m, p| m.max(*p)) } else { self.app.peaks[slot] };
-                let lit = ((20.0 * peak.max(1e-4).log10() + 60.0) / 60.0).clamp(0.0, 1.0) * len;
-                g.fill(rect(x + 92.0, top, 4.0, len), 2.0, RAISED);
-                if lit > 1.0 {
-                    g.fill(rect(x + 92.0, top + len - lit, 4.0, lit), 2.0, ACCENT);
-                }
+            // live level, on a 60 dB scale
+            let peak = if master {
+                self.app.peaks.iter().fold(0f32, |m, p| m.max(*p))
+            } else if mic {
+                self.app.mic_peak
+            } else {
+                self.app.peaks[slot]
+            };
+            let lit = ((20.0 * peak.max(1e-4).log10() + 60.0) / 60.0).clamp(0.0, 1.0) * len;
+            g.fill(rect(x + 92.0, top, 4.0, len), 2.0, RAISED);
+            if lit > 1.0 {
+                g.fill(rect(x + 92.0, top + len - lit, 4.0, lit), 2.0, ACCENT);
             }
             let cap = rect(x + 62.0, y - 9.0, 28.0, 18.0);
             g.fill(cap, 5.0, if over { TEXT } else { 0xd2d2d6 });
@@ -634,6 +638,9 @@ impl Ui {
                 self.button(g, rect(x + 16.0, 496.0, 120.0, 32.0), label, Act::Lock, self.app.cfg.lock_volume);
             } else if mic {
                 g.left("Headset microphone", &g.small, rect(x + 16.0, 440.0, 128.0, 20.0), MUTED);
+                if self.app.mic_blocked {
+                    g.left("Blocked by Windows", &g.small, rect(x + 16.0, 460.0, 128.0, 20.0), WARN);
+                }
             } else {
                 let list: Vec<(usize, String)> = self.app.apps.iter().enumerate().filter(|a| a.1.channel == slot).map(|(i, a)| (i, a.name.clone())).collect();
                 if list.is_empty() {
@@ -1276,6 +1283,7 @@ mod tests {
         };
         app.cfg.volume = [0.85, 1.0, 0.7, 1.0];
         app.peaks = [0.32, 0.06, 0.2, 0.0];
+        app.mic_peak = 0.1;
         app.apps = [("eldenring", 0), ("Discord", 1), ("Spotify", 2), ("brave", 2), ("vlc", 2), ("firefox", 2)]
             .map(|(n, c)| Row { name: n.into(), channel: c })
             .to_vec();

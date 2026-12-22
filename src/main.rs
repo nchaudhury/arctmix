@@ -264,9 +264,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp.0 == METERS => {
                 if with(|u| {
-                    let old = u.app.peaks;
+                    let old = (u.app.peaks, u.app.mic_peak);
                     u.app.read_peaks();
-                    u.page == Page::Mixer && old != u.app.peaks
+                    u.app.read_mic(u.page == Page::Mixer && visible(hwnd));
+                    u.page == Page::Mixer && old != (u.app.peaks, u.app.mic_peak)
                 }) == Some(true)
                 {
                     repaint(hwnd);
@@ -335,7 +336,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_CLOSE => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 let _ = KillTimer(Some(hwnd), METERS);
-                with(|u| u.drop_gfx());
+                with(|u| {
+                    u.app.read_mic(false);
+                    u.drop_gfx()
+                });
             }
             WM_QUERYENDSESSION => return LRESULT(1),
             WM_ENDSESSION => {

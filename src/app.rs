@@ -5,7 +5,7 @@ use crate::plugin::Plugin;
 use crate::route::{self, Borrowed, Device, Watch};
 use crate::setup::{self, Installed};
 use crate::{hid, route::Session};
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_SUCCESS};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eCapture, eRender};
 use windows::Win32::System::Registry::*;
@@ -52,6 +52,13 @@ pub struct App {
     outputs: Vec<Device>,
     headset_id: Option<String>,
     mic: Option<IAudioEndpointVolume>,
+    mic_id: Option<String>,
+    listen: Option<route::Listen>,
+    /// The tick of the last try to listen.
+    listen_try: u32,
+    pub mic_peak: f32,
+    /// Windows' privacy settings keep programs away from microphones.
+    pub mic_blocked: bool,
     pub mic_volume: f32,
     pub mic_muted: bool,
     pub master_muted: bool,
@@ -103,6 +110,11 @@ impl App {
             outputs: vec![],
             headset_id: None,
             mic: None,
+            mic_id: None,
+            listen: None,
+            listen_try: u32::MAX,
+            mic_peak: 0.0,
+            mic_blocked: false,
             mic_volume: 1.0,
             mic_muted: false,
             master_muted: false,
@@ -274,6 +286,7 @@ impl App {
         let inputs = route::devices(eCapture).unwrap_or_default();
         let mic = inputs.iter().find(|d| d.name.contains(route::HEADSET));
         self.mic = mic.and_then(|d| route::volume(&d.id).ok());
+        self.mic_id = mic.map(|d| d.id.clone());
         // programs use the real microphone; Sonar's virtual one is silent without GG
         if let (Some(mic), Ok(now)) = (mic, route::default_device(eCapture))
             && !self.gg
@@ -412,6 +425,7 @@ impl App {
     pub fn reset(&mut self) {
         (self.running, self.headset_id, self.mic, self.ticks) = (None, None, None, 0);
         (self.direct_sound, self.plugin_failed) = (None, false);
+        (self.mic_id, self.listen, self.mic_peak) = (None, None, 0.0);
         (self.outputs, self.spares) = (vec![], vec![]);
         if let Some(h) = &self.headset {
             h.reopen();
@@ -448,6 +462,29 @@ impl App {
         }
     }
 
+    /// The microphone is only listened to while its level is on screen.
+    pub fn read_mic(&mut self, shown: bool) {
+        if !shown {
+            (self.listen, self.mic_peak, self.listen_try) = (None, 0.0, u32::MAX);
+            return;
+        }
+        // twice a second is often enough to look for a microphone that cannot be opened
+        if self.listen.is_none()
+            && self.listen_try != self.ticks
+            && let Some(id) = &self.mic_id
+        {
+            self.listen_try = self.ticks;
+            let r = route::Listen::new(id);
+            self.mic_blocked = r.as_ref().is_err_and(|e| e.code() == E_ACCESSDENIED);
+            self.listen = r.ok();
+        }
+        let now = self.listen.as_ref().map(|l| l.peak());
+        if matches!(now, Some(Err(_))) {
+            self.listen = None;
+        }
+        self.mic_peak = fall(self.mic_peak, now.and_then(|p| p.ok()).unwrap_or(0.0));
+    }
+
     pub fn read_peaks(&mut self) {
         let now = match (&self.running, &self.direct_sound) {
             (Some(r), _) => r.engine().peaks(),
@@ -455,10 +492,7 @@ impl App {
             _ => [0.0; CHANNELS],
         };
         for (p, n) in self.peaks.iter_mut().zip(now) {
-            *p = n.max(*p * 0.82);
-            if *p < 0.001 {
-                *p = 0.0;
-            }
+            *p = fall(*p, n);
         }
     }
 
@@ -525,6 +559,12 @@ impl App {
     pub fn set_autostart(&mut self, on: bool) {
         self.autostart = autostart(Some(on));
     }
+}
+
+/// A meter jumps up and sinks back slowly.
+fn fall(old: f32, new: f32) -> f32 {
+    let p = new.max(old * 0.82);
+    if p < 0.001 { 0.0 } else { p }
 }
 
 impl Drop for App {
