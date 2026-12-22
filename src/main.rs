@@ -18,6 +18,7 @@ mod ui;
 
 use std::cell::RefCell;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use ui::{After, Page, Ui};
 use windows::Win32::{
     Devices::HumanInterfaceDevice::GUID_DEVINTERFACE_HID,
@@ -39,6 +40,7 @@ const TICK: usize = 1;
 const METERS: usize = 2;
 const SETTLE: usize = 3;
 const DEVICES: usize = 4;
+static SECOND_CLICK: AtomicBool = AtomicBool::new(false);
 const TITLE: windows::core::PCWSTR = w!("Arct*Mix");
 
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
@@ -323,6 +325,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TRAY => match lp.0 as u32 & 0xffff {
                 WM_CONTEXTMENU => tray_menu(hwnd),
+                // the second click of a double click must not undo the first
+                WM_LBUTTONDBLCLK => SECOND_CLICK.store(true, Relaxed),
+                WM_LBUTTONUP if SECOND_CLICK.swap(false, Relaxed) => {}
+                WM_LBUTTONUP if visible(hwnd) => {
+                    SendMessageW(hwnd, WM_CLOSE, None, None);
+                }
+                // 0x401 is the keyboard. It only opens, because Windows reports Enter twice
                 WM_LBUTTONUP | 0x401 => open(hwnd),
                 _ => {}
             },
@@ -460,5 +469,33 @@ fn main() -> Result<()> {
             DispatchMessageW(&m);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_on_the_tray_icon_opens_the_window_and_the_next_one_hides_it() {
+        unsafe {
+            let class = w!("arctmix-test");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, ..Default::default() });
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class, None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            let after = |events: &[u32]| {
+                for e in events {
+                    SendMessageW(hwnd, WM_TRAY, None, Some(LPARAM(*e as isize)));
+                }
+                visible(hwnd)
+            };
+            let click = [WM_LBUTTONDOWN, WM_LBUTTONUP];
+            let double = [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP];
+            assert!(after(&click));
+            assert!(!after(&click));
+            assert!(after(&double));
+            assert!(!after(&double));
+            assert!(after(&[0x401, 0x401]), "Enter arrives twice");
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
