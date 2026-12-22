@@ -1,6 +1,6 @@
 //! Ties the parts together: owns the settings, the engine and the headset, and keeps them in step.
 use crate::audio::{CHANNELS, Engine};
-use crate::config::{Config, dial_to_chatmix};
+use crate::config::{Config, dial_moved};
 use crate::route::{self, Borrowed, Device, Watch};
 use crate::{hid, route::Session};
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -373,8 +373,10 @@ impl App {
 
     pub fn head_changed(&mut self, s: hid::State) {
         // the dial speaks for ChatMix only when it moves
-        if self.running() && self.head.present && s.present && s.chatmix != self.head.chatmix {
-            self.cfg.chatmix = dial_to_chatmix(s.chatmix);
+        if self.running()
+            && let Some(v) = dial_moved(self.head.chatmix, s.chatmix)
+        {
+            self.cfg.chatmix = v;
         }
         self.head = s;
         self.apply();
