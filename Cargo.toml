@@ -23,8 +23,11 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
+# the interface and implement macros expand to paths in this crate
+windows-core = "0.101.0"
 
 [profile.release]
 opt-level = "s"

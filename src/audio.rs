@@ -1,6 +1,6 @@
 //! The audio engine. One thread per graph: capture N devices, filter, mix, play to one device.
 //! Everything runs as 96 kHz stereo float; Windows converts at both ends.
-use crate::dsp::{Band, Chain, Limiter, RATE};
+use crate::dsp::{Band, Chain, Leveler, Limiter, RATE};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, Ordering}};
 use std::time::{Duration, Instant};
@@ -19,8 +19,8 @@ const IDLE: Duration = Duration::from_secs(10);
 
 /// What the audio thread applies to one input.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Params { pub bands: Vec<Band>, pub gain: f32 }
-impl Default for Params { fn default() -> Self { Self { bands: vec![], gain: 1.0 } } }
+pub struct Params { pub bands: Vec<Band>, pub gain: f32, pub level: f32 }
+impl Default for Params { fn default() -> Self { Self { bands: vec![], gain: 1.0, level: 0.0 } } }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Source { pub device: String, pub loopback: bool }
@@ -189,13 +189,13 @@ impl Lane {
     }
 }
 
-struct Input { client: IAudioClient, capture: IAudioCaptureClient, ready: Event, channels: usize, lane: Lane, chain: Chain, gain: f32, want: f32 }
+struct Input { client: IAudioClient, capture: IAudioCaptureClient, ready: Event, channels: usize, lane: Lane, chain: Chain, leveler: Leveler, gain: f32, want: f32 }
 
 fn run(s: &Shared, wake: HANDLE, sources: &[Source], output: &str) -> Result<()> { unsafe {
     let mut inputs = Vec::new();
     for src in sources {
         let (client, ready, channels) = open(&src.device, if src.loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 }, false)?;
-        inputs.push(Input { capture: client.GetService()?, client, ready, channels, lane: Lane::new(), chain: Chain::default(), gain: 1.0, want: 1.0 });
+        inputs.push(Input { capture: client.GetService()?, client, ready, channels, lane: Lane::new(), chain: Chain::default(), leveler: Leveler::default(), gain: 1.0, want: 1.0 });
     }
     let (out, out_ready, _) = open(output, 0, true)?;
     let render: IAudioRenderClient = out.GetService()?;
@@ -217,6 +217,7 @@ fn run(s: &Shared, wake: HANDLE, sources: &[Source], output: &str) -> Result<()>
         if s.dirty.swap(false, Ordering::Acquire) {
             for (i, p) in inputs.iter_mut().zip(s.params.lock().unwrap().iter()) {
                 i.chain.set(p.bands.iter().copied());
+                i.leveler.amount = p.level;
                 i.want = p.gain;
             }
         }
@@ -257,6 +258,7 @@ fn run(s: &Shared, wake: HANDLE, sources: &[Source], output: &str) -> Result<()>
             buf.fill([0.0; 2]);
             if !i.lane.read(buf, &sinc) { continue; }
             i.chain.run(buf);
+            i.leveler.run(buf);
             for (m, x) in mix.iter_mut().zip(buf.iter()) {
                 i.gain += (i.want - i.gain) * 0.002; // 5 ms glide, no zipper noise
                 m[0] += x[0] * i.gain;

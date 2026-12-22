@@ -89,6 +89,31 @@ impl Chain {
     }
 }
 
+/// Smart volume: pulls loud and quiet passages toward one level. `amount` 0 is off, 1 is strongest.
+#[derive(Default)]
+pub struct Leveler { pub amount: f32, power: f32, gain: f32 }
+
+impl Leveler {
+    pub fn run(&mut self, frames: &mut [[f32; 2]]) {
+        if self.amount <= 0.0 { self.gain = 0.0; return; }
+        for chunk in frames.chunks_mut(96) {
+            let p = chunk.iter().map(|f| f[0] * f[0] + f[1] * f[1]).sum::<f32>() / (2 * chunk.len()) as f32;
+            // 20 ms up, 400 ms down
+            self.power += (p - self.power) * if p > self.power { 0.05 } else { 0.0025 };
+            let db = 10.0 * self.power.max(1e-12).log10();
+            // leave near silence alone, or it would pull up hiss
+            let want = if db < -60.0 { 0.0 } else { ((-23.0 - db) * 0.8 * self.amount).clamp(-18.0, 12.0) };
+            let from = self.gain;
+            self.gain += (want - self.gain) * 0.05;
+            let n = chunk.len() as f32;
+            for (i, f) in chunk.iter_mut().enumerate() {
+                let g = 10f32.powf((from + (self.gain - from) * i as f32 / n) / 20.0);
+                *f = f.map(|x| x * g);
+            }
+        }
+    }
+}
+
 /// Look-ahead peak limiter: the user's EQ boosts by 5 dB, so full-scale audio would clip without it.
 pub struct Limiter { delay: Vec<[f32; 2]>, pos: usize, gain: f32, hold: usize, target: f32 }
 
@@ -159,6 +184,17 @@ mod tests {
             let db = 20.0 * (rms / (0.1 / 2f64.sqrt())).log10();
             assert!((db - total_db(&c, freq)).abs() < 0.02, "{freq} Hz: {db}");
         }
+    }
+
+    #[test]
+    fn leveler_narrows_the_gap_between_loud_and_quiet() {
+        let settled = |amp: f64, amount: f32| {
+            let mut x: Vec<[f32; 2]> = (0..192_000).map(|i| [((2.0 * PI * 997.0 * i as f64 / RATE).sin() * amp) as f32; 2]).collect();
+            Leveler { amount, ..Default::default() }.run(&mut x);
+            20.0 * x[144_000..].iter().fold(0f32, |m, f| m.max(f[0].abs())).log10()
+        };
+        let gap = |amount| settled(0.5, amount) - settled(0.05, amount);
+        assert!((gap(0.0) - 20.0).abs() < 0.01 && gap(1.0) < 8.0, "{}", gap(1.0));
     }
 
     #[test]
