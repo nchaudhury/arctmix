@@ -69,7 +69,7 @@ jobs:
           Import-Certificate t.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
           drv\devcon.exe install drv\SimpleAudioSample.inf ROOT\SimpleAudioSample | Select-Object -Last 1
           Start-Sleep 6
-          mkdir C:\arctis-apo | Out-Null; icacls C:\arctis-apo /grant 'Everyone:(OI)(CI)F' | Out-Null
+          mkdir C:\arctis-apo | Out-Null; icacls C:\arctis-apo /grant 'Everyone:(OI)(CI)F' '*S-1-5-33:(OI)(CI)F' '*S-1-5-19:(OI)(CI)F' '*S-1-15-2-1:(OI)(CI)F' | Out-Null
           Copy-Item apo\target\release\arctis_apo.dll, apo\target\release\spike.exe C:\arctis-apo
           $id = '{6F1D2C0A-5B1E-4A7E-9C55-2F1F8A7D3E01}'
           $k = "HKLM:\SOFTWARE\Classes\CLSID\$id\InprocServer32"; New-Item $k -Force | Out-Null
@@ -81,7 +81,10 @@ jobs:
           $s = 'C:\arctis-apo\spike.exe'
           function Show($t) { "==== $t"; if (Test-Path C:\arctis-apo\log.txt) { Get-Content C:\arctis-apo\log.txt; Remove-Item C:\arctis-apo\log.txt -Force } else { '  the plug-in was never loaded' } }
           function Two { $a = Start-Process $s 'tone 500 0.10 5' -PassThru -NoNewWindow; $b = Start-Process $s 'tone 1200 0.03 5' -PassThru -NoNewWindow; Start-Sleep 2; & $s sessions; Wait-Process -Id $a.Id, $b.Id }
+          function Again { Stop-Process -Name audiodg -Force -ErrorAction SilentlyContinue; Restart-Service AudioEndpointBuilder -Force; Start-Service Audiosrv; Start-Sleep 3; "audiodg: $((Get-Process audiodg -ErrorAction SilentlyContinue).Id)" }
+          function Fx { Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render' | ForEach-Object { $f = "$($_.PSPath)\FxProperties"; if (Test-Path $f) { $k = Get-Item $f; "effects of $($_.PSChildName)"; $k.GetValueNames() | ForEach-Object { "   $_ [$($k.GetValueKind($_))] = $($k.GetValue($_) -join ',')" } } } }
           "#### before"; Two
-          "#### plug-in set, Windows setting untouched"; & $s setfx $id; Restart-Service Audiosrv -Force; Start-Sleep 2; Two; Show 'log'
+          "#### plug-in set, Windows setting untouched"; & $s setfx $id; Again; Two; Show 'log'; Fx
           "#### DisableProtectedAudioDG = 1"; New-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio' -Name DisableProtectedAudioDG -Value 1 -PropertyType DWord -Force | Out-Null
-          Restart-Service Audiosrv -Force; Start-Sleep 2; Two; Show 'log'
+          Again; Two; Show 'log'
+          Get-WinEvent -FilterHashtable @{LogName='System','Application','Microsoft-Windows-Audio/Operational','Microsoft-Windows-CodeIntegrity/Operational'; StartTime=(Get-Date).AddMinutes(-4)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'arctis|audiodg|APO|effect' } | Select-Object -First 12 | ForEach-Object { "event $($_.LogName) $($_.Id): $($_.Message -replace '\s+',' ')" }
