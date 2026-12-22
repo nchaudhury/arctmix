@@ -1,6 +1,6 @@
 //! Ties the parts together: owns the settings, the engine and the headset, and keeps them in step.
 use crate::audio::{CHANNELS, Engine};
-use crate::config::{Config, dial_moved};
+use crate::config::{Config, chatmix_to_dial, dial_to_chatmix};
 use crate::plugin::Plugin;
 use crate::route::{self, Borrowed, Device, Watch};
 use crate::setup::{self, Installed};
@@ -253,9 +253,7 @@ impl App {
         if route::default_device(eRender).ok().as_deref() != Some(headset) {
             route::set_default(headset)?;
         }
-        if let Some(h) = &self.headset {
-            h.set(hid::Set::DialEvents(true));
-        }
+        self.take_dial();
         Ok(Direct { plugin, _watch: Watch::new(headset, self.notify.0, self.notify.1).ok() })
     }
 
@@ -269,10 +267,16 @@ impl App {
         if !guarded && let Ok(exe) = std::env::current_exe() {
             self.guard = std::process::Command::new(exe).args(["--guard", &std::process::id().to_string()]).spawn().ok();
         }
+        self.take_dial();
+        Ok(running)
+    }
+
+    /// Makes the dial turn ChatMix, starting from the app's own setting.
+    fn take_dial(&self) {
         if let Some(h) = &self.headset {
             h.set(hid::Set::DialEvents(true));
+            h.set(hid::Set::ChatMix(chatmix_to_dial(self.cfg.chatmix)));
         }
-        Ok(running)
     }
 
     pub fn attach(&mut self) {
@@ -510,6 +514,14 @@ impl App {
         self.cfg.volume[ch] = v.clamp(0.0, self.cfg.master);
         self.apply();
     }
+    pub fn set_chatmix(&mut self, v: f32) {
+        let (was, now) = (chatmix_to_dial(self.cfg.chatmix), chatmix_to_dial(v));
+        self.cfg.chatmix = v;
+        if let (Some(h), true) = (&self.headset, self.running() && was != now) {
+            h.set(hid::Set::ChatMix(now));
+        }
+        self.apply();
+    }
     pub fn toggle_mute(&mut self, ch: usize) {
         self.cfg.mute[ch] ^= true;
         self.apply();
@@ -557,10 +569,8 @@ impl App {
 
     pub fn head_changed(&mut self, s: hid::State) {
         // the dial speaks for ChatMix only when it moves
-        if self.running()
-            && let Some(v) = dial_moved(self.head.chatmix, s.chatmix)
-        {
-            self.cfg.chatmix = v;
+        if self.running() && s.dial_turns != 0 && s.dial_turns != self.head.dial_turns {
+            self.cfg.chatmix = dial_to_chatmix(s.chatmix);
         }
         self.head = s;
         self.apply();
