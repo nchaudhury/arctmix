@@ -321,7 +321,8 @@ impl App {
 
     /// After a USB device came or went. Mice and pads do that all day, so only a change of outputs restarts anything.
     pub fn devices_changed(&mut self, outputs: Vec<Device>) {
-        if outputs != self.outputs {
+        // a base station that was replugged within the wait brings back the same outputs, but not its connection
+        if outputs != self.outputs || !self.head.present {
             self.reset();
         }
     }
@@ -463,6 +464,7 @@ mod tests {
     fn a_new_mouse_leaves_the_sound_alone() {
         let mut app = App::demo();
         app.outputs = app.spares.clone();
+        app.head.present = true;
         app.devices_changed(app.spares.clone());
         assert!(app.headset_found(), "nothing to hear changed");
         app.devices_changed(vec![]);
