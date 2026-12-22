@@ -267,8 +267,12 @@ mod tests {
 mod live {
     use super::*;
     use crate::config::Config;
+    use crate::dsp::{Chain, Kind};
     use std::f64::consts::TAU;
     use std::time::Instant;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
     const FIRST: [f64; 12] = [40.0, 100.0, 380.0, 950.0, 1500.0, 2500.0, 4000.0, 7350.0, 8500.0, 10800.0, 14000.0, 18000.0];
     const SECOND: [f64; 12] = [60.0, 150.0, 450.0, 1100.0, 1700.0, 2800.0, 4500.0, 6500.0, 9200.0, 11500.0, 15000.0, 19000.0];
@@ -426,5 +430,209 @@ mod live {
         println!("worst errors: game {:.3}, chat {:.3}, app gone {:.3} dB", worst[0], worst[1], worst[2]);
         let _ = (a.wait(), b.wait());
         assert!(both.is_some() && worst.iter().all(|w| *w < 0.15));
+    }
+
+    const BURST: usize = 4096;
+    const QUIET: f32 = 5e-6; // 26 dB under AMP: a 12 dB boost in the app on top of a 12 dB band still stays under it
+
+    /// Noise from about 500 Hz to 8 kHz with peak `QUIET`, the same for the same seed.
+    fn noise(rate: f64, mut seed: u64) -> Vec<f32> {
+        let mut x: Vec<[f32; 2]> = (0..BURST)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                [(seed >> 40) as f32 / (1 << 23) as f32 - 1.0; 2]
+            })
+            .collect();
+        let mut band = Chain::default();
+        band.set_coefs([(Kind::HighPass, 500.0), (Kind::LowPass, 8000.0)].iter().map(|(k, f)| Band::new(*k, *f, 0.0, 0.707).coef_at(rate)));
+        band.run(&mut x);
+        let peak = x.iter().fold(0f32, |m, f| m.max(f[0].abs()));
+        x.iter().map(|f| f[0] / peak * QUIET).collect()
+    }
+
+    /// Where `sent` starts in `got`, in samples: the peak of their cross-correlation, refined by a parabola through it
+    /// and its two neighbours. None when nothing there looks like `sent`.
+    fn find(sent: &[f32], got: &[f32]) -> Option<f64> {
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>();
+        let c: Vec<f64> = got.windows(sent.len()).map(|w| dot(sent, w)).collect();
+        let (k, &top) = c.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+        let w = &got[k..k + sent.len()];
+        let likeness = top / (dot(sent, sent) * dot(w, w)).sqrt(); // 1 for a copy, NaN for silence
+        if likeness.is_nan() || likeness < 0.4 || k == 0 || k + 1 == c.len() {
+            return None;
+        }
+        Some(k as f64 + 0.5 * (c[k - 1] - c[k + 1]) / (c[k - 1] - 2.0 * top + c[k + 1]))
+    }
+
+    #[test]
+    fn delay_estimator() {
+        let sent = noise(48_000.0, 1);
+        let late = |x: &[f32]| [&[0.0; 1000][..], x, &[0.0; 1000]].concat();
+        let plain = find(&sent, &late(&sent)).unwrap() - 1000.0;
+        // through the EQ the app starts with on Game
+        let mut eq = Chain::default();
+        eq.set_coefs(Config::default().params(0, false, false).bands.iter().map(|b| b.coef_at(48_000.0)));
+        let mut x: Vec<_> = late(&sent).iter().map(|x| [*x; 2]).collect();
+        eq.run(&mut x);
+        let equalized = find(&sent, &x.iter().map(|f| f[0]).collect::<Vec<_>>()).unwrap() - 1000.0;
+        println!("estimate off by {plain:+.3} samples for a shift alone, {equalized:+.3} with the EQ (its own phase)");
+        // 0.3 of a sample later still, by windowed sinc: what the interpolation is worth
+        let (x, pi) = (late(&sent), TAU / 2.0);
+        let sinc = |t: f64| (pi * t).sin() / (pi * t) * (0.5 + 0.5 * (pi * t / 33.0).cos());
+        let moved: Vec<f32> = (0..x.len())
+            .map(|n| (-32..=32).map(|k| *x.get(n.wrapping_add_signed(-k)).unwrap_or(&0.0) as f64 * sinc(k as f64 - 0.3)).sum::<f64>() as f32)
+            .collect();
+        let part = find(&sent, &moved).unwrap() - 1000.3;
+        println!("and by {part:+.3} for a further 0.3 of a sample");
+        assert!(plain.abs() < 0.01 && part.abs() < 0.1 && equalized.abs() < 10.0);
+        assert_eq!(find(&sent, &late(&noise(48_000.0, 2))), None);
+        assert_eq!(find(&sent, &late(&[0.0; BURST])), None);
+    }
+
+    /// Seconds on the clock that WASAPI's timestamps use.
+    fn now() -> f64 {
+        let (mut t, mut f) = (0, 0);
+        unsafe {
+            QueryPerformanceCounter(&mut t).unwrap();
+            QueryPerformanceFrequency(&mut f).unwrap();
+        }
+        t as f64 / f as f64
+    }
+
+    fn median(x: &mut [f64]) -> f64 {
+        x.sort_by(f64::total_cmp);
+        (x[(x.len() - 1) / 2] + x[x.len() / 2]) / 2.0
+    }
+
+    /// The delay from handing sound to Windows until it is in the mix of the output in ARCTIS_TEST_OUTPUT. Nothing else
+    /// may play. Run it without the plug-in (app closed), with the plug-in (app closed) and with the app running: the
+    /// difference is what the plug-in adds, less whatever the effect it replaces on that output added.
+    /// Not covered, as all of it comes after the mix: USB, the wireless link and the headset itself.
+    /// `cargo test --release live_delay -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_delay() {
+        const STREAMS_MEASURED: usize = 20;
+        let view = View::open().ok();
+        let turns = || view.as_ref().map(|v| v.streams.iter().map(|s| s.turn.load(Acquire)).collect::<Vec<_>>());
+        let (mut handed_all, mut clock_all, mut rate) = (vec![], vec![], 0.0);
+        for stream in 1..=STREAMS_MEASURED {
+            let before = turns();
+            let (tap, tap_ch, _) = client(AUDCLNT_STREAMFLAGS_LOOPBACK);
+            let (c, ch, r) = client(AUDCLNT_STREAMFLAGS_EVENTCALLBACK);
+            rate = r;
+            unsafe {
+                let (mut period, mut shortest) = (0, 0);
+                c.GetDevicePeriod(Some(&mut period), Some(&mut shortest)).unwrap();
+                if stream == 1 {
+                    println!("rate {rate}, device period {} ms (shortest {} ms)", period as f64 / 1e4, shortest as f64 / 1e4);
+                    let (latency, size) = (c.GetStreamLatency().unwrap(), c.GetBufferSize().unwrap());
+                    println!("stream latency {} ms, buffer {size} frames (200 ms asked for)", latency as f64 / 1e4);
+                    let engine = c.cast::<IAudioClient3>().and_then(|c3| {
+                        let (mut default, mut step, mut min, mut max) = (0, 0, 0, 0);
+                        let format = c3.GetMixFormat()?;
+                        let got = c3.GetSharedModeEnginePeriod(format, &mut default, &mut step, &mut min, &mut max);
+                        CoTaskMemFree(Some(format as _));
+                        got.map(|()| format!("default {default}, step {step}, min {min}, max {max} frames"))
+                    });
+                    println!("shared-mode engine periods: {}", engine.unwrap_or_else(|e| format!("not available ({e})")));
+                }
+                let wake = CreateEventW(None, false, false, None).unwrap();
+                c.SetEventHandle(wake).unwrap();
+                let render: IAudioRenderClient = c.GetService().unwrap();
+                let clock: IAudioClock = c.GetService().unwrap();
+                let ticks = clock.GetFrequency().unwrap() as f64;
+                let cap: IAudioCaptureClient = tap.GetService().unwrap();
+                // our own buffer holds two periods: enough not to run dry, and the same for every stream
+                let fill = (2.0 * period as f64 * 1e-7 * rate).round() as usize;
+                let sent = noise(rate, 1);
+                let lead = rate as usize / 5; // silence while the stream settles
+                let total = lead + BURST + rate as usize / 5;
+                // `zero` collects when the stream's clock was at frame 0, `stamps` each packet's place and time
+                let (mut written, mut handed, mut zero) = (0, None, vec![]);
+                let (mut got, mut stamps, mut origin) = (vec![], vec![], None);
+                tap.Start().unwrap();
+                let mut running = false;
+                while written < total {
+                    if running {
+                        assert_eq!(WaitForSingleObject(wake, 1000), WAIT_OBJECT_0, "the output stopped");
+                    }
+                    let free = fill.saturating_sub(c.GetCurrentPadding().unwrap() as usize);
+                    if free > 0 {
+                        let b = std::slice::from_raw_parts_mut(render.GetBuffer(free as u32).unwrap() as *mut f32, free * ch);
+                        for f in b.chunks_exact_mut(ch) {
+                            f.fill(written.checked_sub(lead).and_then(|i| sent.get(i)).copied().unwrap_or(0.0));
+                            written += 1;
+                        }
+                        let at = now();
+                        render.ReleaseBuffer(free as u32, 0).unwrap();
+                        if written > lead {
+                            handed.get_or_insert(at); // the block with the noise's first frame
+                        }
+                    }
+                    if !running {
+                        c.Start().unwrap();
+                        running = true;
+                    }
+                    let (mut position, mut at) = (0, 0);
+                    clock.GetPosition(&mut position, Some(&mut at)).unwrap();
+                    if position > 0 {
+                        zero.push(at as f64 * 1e-7 - position as f64 / ticks);
+                    }
+                    while cap.GetNextPacketSize().unwrap() > 0 {
+                        let (mut data, mut n, mut flags, mut position, mut at) = (std::ptr::null_mut(), 0, 0, 0, 0);
+                        cap.GetBuffer(&mut data, &mut n, &mut flags, Some(&mut position), Some(&mut at)).unwrap();
+                        let index = (position - *origin.get_or_insert(position)) as usize;
+                        got.resize(index, 0.0); // a gap is silence
+                        if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                            got.resize(index + n as usize, 0.0);
+                        } else {
+                            got.extend(std::slice::from_raw_parts(data as *const f32, n as usize * tap_ch).chunks_exact(tap_ch).map(|f| f[0]));
+                        }
+                        if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0 {
+                            stamps.push((index, at as f64 * 1e-7));
+                        }
+                        cap.ReleaseBuffer(n).unwrap();
+                    }
+                }
+                c.Stop().unwrap();
+                tap.Stop().unwrap();
+                CloseHandle(wake).unwrap();
+                let peak = got.iter().fold(0f32, |m, x| m.max(x.abs()));
+                assert!(peak <= AMP as f32, "stopped: the mix peaks at {peak}, over -80 dBFS (other sound, or a large boost)");
+                let start = find(&sent, &got).expect("the noise is not in the mix: muted, or other sound playing");
+                // a loopback frame's time: its packet's timestamp plus its place in the packet
+                let mut at_zero: Vec<f64> =
+                    stamps.iter().filter(|s| s.0 as f64 >= start && (s.0 as f64) < start + BURST as f64).map(|s| s.1 - s.0 as f64 / rate).collect();
+                let mixed = median(&mut at_zero) + start / rate;
+                // `handed` counts from ReleaseBuffer, our two buffered periods included; `clock` from when IAudioClock says
+                // the stream reached that frame. Unreported delay moves both; delay a plug-in reports may not show in `clock`.
+                let handed = (mixed - handed.unwrap()) * rate;
+                let clock = (mixed - median(&mut zero) - lead as f64 / rate) * rate;
+                let ran = if turns() != before { "ran" } else { "did not run" };
+                let app = view.as_ref().is_some_and(|v| v.app_lives(GetTickCount64()));
+                println!(
+                    "stream {stream:>2}: handed to mix {:7.3} ms {handed:8.1} samples, clock to mix {:7.3} ms {clock:8.1} samples; plug-in {ran}, app running: {app}",
+                    handed / rate * 1e3,
+                    clock / rate * 1e3
+                );
+                handed_all.push(handed);
+                clock_all.push(clock);
+            }
+        }
+        for (name, mut x) in [("handed to mix", handed_all), ("clock to mix", clock_all)] {
+            let mid = median(&mut x);
+            let ms = |s: f64| s / rate * 1e3;
+            println!(
+                "{name}: median {:.3} ms ({mid:.1} samples), min {:.3} ms ({:.1}), max {:.3} ms ({:.1})",
+                ms(mid),
+                ms(x[0]),
+                x[0],
+                ms(x[x.len() - 1]),
+                x[x.len() - 1]
+            );
+        }
     }
 }
