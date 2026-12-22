@@ -268,7 +268,7 @@ impl Headset {
         let (tx, rx) = channel();
         let wake = event()?;
         let raw = wake.0.0 as usize;
-        let thread = std::thread::Builder::new().name("headset".into()).spawn(move || run(rx, HANDLE(raw as _), changed)).ok();
+        let thread = std::thread::Builder::new().name("headset".into()).spawn(move || run(rx, HANDLE(raw as _), changed, session)).ok();
         Ok(Self { tx, wake, thread })
     }
     fn send(&self, m: Msg) {
@@ -295,13 +295,23 @@ impl Drop for Headset {
     }
 }
 
-fn run(rx: Receiver<Msg>, wake: HANDLE, changed: impl Fn(State)) {
+/// `session` is a parameter so the tests can run this loop without a device.
+fn run<F: Fn(State)>(rx: Receiver<Msg>, wake: HANDLE, changed: F, mut session: impl FnMut(&Receiver<Msg>, HANDLE, &mut State, &F) -> Result<bool>) {
     loop {
         let mut state = State::default();
         let quit = session(&rx, wake, &mut state, &changed);
         changed(State::default());
-        if matches!(quit, Ok(true)) {
-            return;
+        match quit {
+            Ok(true) => return,
+            // asked to reopen: waiting below would hide the headset and throw away the next setting sent
+            Ok(false) => {
+                // the reopen used up the signal; anything queued behind it must still wake the new session
+                unsafe {
+                    let _ = SetEvent(wake);
+                }
+                continue;
+            }
+            Err(_) => {}
         }
         // unplugged: sleep until something happens, with a slow retry in case a notification was missed
         unsafe {
@@ -338,13 +348,13 @@ fn session(rx: &Receiver<Msg>, wake: HANDLE, state: &mut State, changed: &impl F
             WAIT_OBJECT_0 => {
                 while let Ok(m) = rx.try_recv() {
                     match m {
-                        Msg::Quit => {
+                        Msg::Quit | Msg::Reopen => {
+                            // store a change still waiting; a device that is already gone cannot take it
                             if save_at.is_some() {
-                                save(&cmd)?;
+                                let _ = save(&cmd);
                             }
-                            return Ok(true);
+                            return Ok(matches!(m, Msg::Quit));
                         }
-                        Msg::Reopen => return Ok(false),
                         Msg::Set(s) => {
                             cmd.write(&s.report())?;
                             std::thread::sleep(Duration::from_millis(50));
@@ -431,6 +441,26 @@ mod tests {
                 assert!(r[2..].iter().all(|x| *x <= 100), "{s:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_reopen_starts_the_next_session_at_once() {
+        let (_tx, rx) = channel();
+        let wake = event().unwrap();
+        let (mut sessions, began) = (0, Instant::now());
+        run(
+            rx,
+            wake.0,
+            |_| {},
+            |_, wake, _, _| {
+                sessions += 1;
+                if sessions == 2 {
+                    assert_eq!(unsafe { WaitForMultipleObjects(&[wake], false, 0) }, WAIT_OBJECT_0, "queued messages would sit unread");
+                }
+                Ok(sessions == 2)
+            },
+        );
+        assert!(began.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

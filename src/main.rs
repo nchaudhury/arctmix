@@ -211,7 +211,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp.0 == TICK => {
                 let show = visible(hwnd);
-                if with(|u| u.app.tick() | u.revealed()) == Some(true) && show {
+                if with(|u| u.app.tick() | u.revealed() | u.expired()) == Some(true) && show {
                     repaint(hwnd);
                 }
             }
