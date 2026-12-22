@@ -173,7 +173,8 @@ fn patient(f: impl Fn() -> std::io::Result<()>) -> Result<()> {
 
 /// Creates the file for the shared memory. Windows' audio engine (LS) and whoever is logged in (IU) may read and write it.
 fn make_link() -> Result<()> {
-    patient(|| std::fs::write(path(), []))?;
+    // not emptied: a running app still has it mapped during an update, and Windows would refuse
+    patient(|| std::fs::File::options().create(true).truncate(false).write(true).open(path()).map(drop))?;
     View::open()?; // gives it its size
     unsafe {
         let mut sd = PSECURITY_DESCRIPTOR::default();
