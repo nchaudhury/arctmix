@@ -19,6 +19,7 @@ use windows::Win32::{
     Devices::HumanInterfaceDevice::GUID_DEVINTERFACE_HID,
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
+    Media::Audio::eRender,
     System::{Com::*, LibraryLoader::GetModuleHandleW, Power::*, Threading::*},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -32,6 +33,7 @@ const WM_MOUSELEAVE: u32 = 0x02a3; // lives in a module we need nothing else fro
 const TICK: usize = 1;
 const METERS: usize = 2;
 const SETTLE: usize = 3;
+const DEVICES: usize = 4;
 const TITLE: windows::core::PCWSTR = w!("Arctis");
 
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
@@ -61,18 +63,23 @@ fn open(hwnd: HWND) {
     }
 }
 
-fn menu(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize {
+/// Opens at the mouse, unless a place is given.
+fn menu(hwnd: HWND, items: &[(usize, &str, bool)], place: Option<POINT>) -> usize {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return 0 };
         for (id, text, checked) in items {
             let _ = if text.is_empty() {
                 AppendMenuW(m, MF_SEPARATOR, 0, None)
             } else {
-                AppendMenuW(m, if *checked { MF_CHECKED } else { MF_STRING }, *id, &HSTRING::from(*text))
+                // a single & would be swallowed as the mark for a shortcut letter
+                AppendMenuW(m, if *checked { MF_CHECKED } else { MF_STRING }, *id, &HSTRING::from(text.replace('&', "&&")))
             };
         }
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
+        let p = place.unwrap_or_else(|| {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            p
+        });
         let _ = SetForegroundWindow(hwnd); // otherwise the menu stays open after a click elsewhere
         let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None);
         let _ = DestroyMenu(m);
@@ -81,9 +88,16 @@ fn menu(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize {
 }
 
 fn after(hwnd: HWND, a: After) {
+    // opened from the keyboard, a menu belongs under its control, not wherever the mouse was left
+    let place = with(|u| u.focused()).flatten().map(|r| unsafe {
+        let s = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let mut p = POINT { x: (r.left * s) as i32, y: (r.bottom * s) as i32 };
+        let _ = ClientToScreen(hwnd, &mut p);
+        p
+    });
     let numbered = |names: &[String], checked: Option<usize>| {
         let items: Vec<(usize, &str, bool)> = names.iter().enumerate().map(|(i, n)| (i + 1, n.as_str(), Some(i) == checked)).collect();
-        menu(hwnd, &items).checked_sub(1)
+        menu(hwnd, &items, place).checked_sub(1)
     };
     let choose_channel = |name: String, at: usize| {
         if let Some(c) = numbered(&config::NAMES.map(String::from), Some(at)) {
@@ -104,7 +118,12 @@ fn after(hwnd: HWND, a: After) {
             }
         }
         After::SpareMenu => {
-            let Some((list, now)) = with(|u| (u.app.spares.clone(), u.app.spare().map(|d| d.id.clone()))) else { return };
+            let Some((list, now)) = with(|u| {
+                u.app.attach(); // outputs plugged in or removed since the last look
+                (u.app.spares.clone(), u.app.spare().map(|d| d.id.clone()))
+            }) else {
+                return;
+            };
             let names: Vec<String> = list.iter().map(|d| d.name.clone()).collect();
             if let Some(i) = numbered(&names, list.iter().position(|d| Some(&d.id) == now.as_ref())) {
                 with(|u| u.app.use_spare(list[i].id.clone()));
@@ -121,7 +140,7 @@ fn tray_menu(hwnd: HWND) {
         items.extend([(10, "Noise cancelling off", anc == 0), (11, "Transparency", anc == 1), (12, "Noise cancelling on", anc == 2), (0, "", false)]);
     }
     items.extend([(2, "Lock volume at 100%", lock), (0, "", false), (3, "Quit", false)]);
-    match menu(hwnd, &items) {
+    match menu(hwnd, &items, None) {
         1 => open(hwnd),
         2 => {
             with(|u| u.app.toggle_lock());
@@ -199,7 +218,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp.0 == TICK => {
                 let show = visible(hwnd);
-                if with(|u| u.app.tick() | u.revealed()) == Some(true) && show {
+                if with(|u| u.app.tick() | u.revealed() | u.expired()) == Some(true) && show {
                     repaint(hwnd);
                 }
             }
@@ -218,6 +237,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = KillTimer(Some(hwnd), SETTLE);
                 with(|u| u.app.reset());
             }
+            WM_TIMER if wp.0 == DEVICES => {
+                let _ = KillTimer(Some(hwnd), DEVICES);
+                with(|u| u.app.devices_changed(route::devices(eRender).unwrap_or_default()));
+            }
             WM_POWERBROADCAST => {
                 if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC {
                     SetTimer(Some(hwnd), SETTLE, 1500, None);
@@ -226,7 +249,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_DEVICECHANGE => {
                 if wp.0 as u32 == DBT_DEVICEARRIVAL || wp.0 as u32 == DBT_DEVICEREMOVECOMPLETE {
-                    SetTimer(Some(hwnd), SETTLE, 1500, None);
+                    SetTimer(Some(hwnd), DEVICES, 1500, None);
                 }
                 return LRESULT(1);
             }

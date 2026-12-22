@@ -44,15 +44,12 @@ impl Eq {
         ];
         Self { bands: bands.map(|(k, f, g, q)| Band::new(k, f, g, q)), tone: [bass, 0.0, 0.0], ..Self::flat() }
     }
+    /// While on, every filter in a fixed order: the audio chain keeps each one's memory by its place.
     pub fn active(&self) -> Vec<Band> {
         if !self.on {
             return vec![];
         }
-        self.bands
-            .into_iter()
-            .chain(tone_bands(self.tone))
-            .filter(|b| b.on && (b.gain != 0.0 || matches!(b.kind, Kind::LowPass | Kind::HighPass | Kind::Notch)))
-            .collect()
+        self.bands.into_iter().chain(tone_bands(self.tone)).map(|b| Band { on: b.on && (b.gain != 0.0 || !b.kind.has_gain()), ..b }).collect()
     }
 }
 
@@ -270,9 +267,16 @@ pub fn dial_to_chatmix([game, chat]: [u8; 2]) -> f32 {
     (chat as f32 - game as f32) / 100.0
 }
 
+/// The ChatMix a turn of the dial asks for. 0, 0 is a position not read yet (one side is always 100),
+/// so the first reading after a connect does not replace the saved setting.
+pub fn dial_moved(was: [u8; 2], now: [u8; 2]) -> Option<f32> {
+    (was != [0, 0] && now != [0, 0] && was != now).then(|| dial_to_chatmix(now))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsp::Chain;
 
     #[test]
     fn settings_survive_a_round_trip() {
@@ -316,6 +320,26 @@ mod tests {
         assert_eq!(c.params(2, false, false).gain, 0.0);
     }
 
+    /// Dragging a point's gain through zero must not disturb the other filters.
+    #[test]
+    fn a_point_passing_zero_does_not_click() {
+        let mut eq = Eq::tuned(2.0);
+        eq.bands[1].gain = 0.1;
+        let mut zero = eq.clone();
+        zero.bands[1].gain = 0.0;
+        let tone: Vec<[f32; 2]> = (0..48_000).map(|i| [(i as f32 * std::f32::consts::TAU * 60.0 / 96_000.0).sin() * 0.5; 2]).collect();
+        let play = |first: &Eq| {
+            let (mut chain, mut x) = (Chain::default(), tone.clone());
+            chain.set(first.active().into_iter());
+            chain.run(&mut x[..24_000]);
+            chain.set(zero.active().into_iter());
+            chain.run(&mut x[24_000..]);
+            x
+        };
+        let worst = play(&eq).iter().zip(play(&zero)).skip(24_000).fold(0f32, |m, (a, b)| m.max((a[0] - b[0]).abs()));
+        assert!(worst < 0.01, "{worst}");
+    }
+
     #[test]
     fn channels_follow_the_master_down_but_not_up() {
         let mut c = Config { volume: [1.0, 0.7, 0.3, 0.0], ..Default::default() };
@@ -338,5 +362,7 @@ mod tests {
         c.chatmix = -1.0;
         assert!(c.params(1, false, false).gain == 0.0 && c.params(0, false, false).gain == 1.0);
         assert_eq!((dial_to_chatmix([100, 100]), dial_to_chatmix([50, 100]), dial_to_chatmix([100, 0])), (0.0, 0.5, -1.0));
+        assert_eq!((dial_moved([0, 0], [100, 100]), dial_moved([100, 100], [0, 0]), dial_moved([100, 100], [100, 100])), (None, None, None));
+        assert_eq!(dial_moved([100, 100], [50, 100]), Some(0.5));
     }
 }
