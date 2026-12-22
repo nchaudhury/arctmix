@@ -4,6 +4,7 @@ use crate::app::App;
 use crate::config::{Eq, NAMES};
 use crate::dsp::{Band, Coef, Kind, tone_bands, total_db};
 use crate::hid::{Power, Set, State};
+use crate::setup::Installed;
 use windows::Win32::{
     Foundation::*,
     Graphics::{Direct2D::Common::*, Direct2D::*, DirectWrite::*, Dxgi::Common::*},
@@ -51,6 +52,7 @@ pub enum Act {
     Spare,
     FlatWhenOff,
     Exclusive,
+    Plugin,
     Mute(usize),
     ChatMix,
     Lock,
@@ -351,6 +353,8 @@ pub enum After {
     /// The programs of a channel that do not fit in its strip.
     MoreMenu(usize),
     SpareMenu,
+    /// Install or remove the plug-in, with admin rights.
+    Plugin,
 }
 
 impl Ui {
@@ -538,7 +542,7 @@ impl Ui {
             ("SteelSeries GG is running and controls the headset. Close it to use this app", true)
         } else if !self.app.headset_found() {
             ("Waiting for the headset's base station", false)
-        } else if self.app.spares.is_empty() {
+        } else if self.app.spares.is_empty() && !self.app.direct_sound() {
             ("No second output found. Programs need one to play into, for example a monitor or the PC's own speakers", false)
         } else {
             return false;
@@ -828,13 +832,27 @@ impl Ui {
     }
 
     fn settings(&mut self, g: &Gfx) {
+        let direct = self.app.direct_sound();
+        let plugin = match self.app.plugin {
+            _ if self.app.installing => Some("Working\u{2026}"),
+            Installed::Yes => Some("Remove plug-in"),
+            Installed::Old => Some("Update plug-in"),
+            Installed::No => crate::setup::available().then_some("Install plug-in"),
+        };
         let delay = match self.app.delay() {
+            _ if direct => "The audio plug-in does the EQ inside Windows. Programs play straight to the headset".into(),
+            _ if self.app.install_failed => "The plug-in could not be changed. The sound works as before".into(),
+            _ if self.app.plugin == Installed::Yes => "Windows did not start the audio plug-in, so this app mixes the sound itself".into(),
+            measured if plugin.is_some() => {
+                let now = measured.map_or(String::new(), |(ms, _)| format!("Measured delay {ms:.0} ms. "));
+                now + "The audio plug-in adds none. Windows asks for admin rights, and sound stops briefly"
+            }
             Some((ms, true)) => format!("Uses the headset for this app alone. Measured delay {ms:.0} ms"),
             Some((ms, false)) => format!("The headset is shared right now. Measured delay {ms:.0} ms"),
             None => "Uses the headset for this app alone. The delay is measured while sound plays".into(),
         };
         let rows = [
-            (Act::Exclusive, "Shortest delay", delay.as_str(), self.app.cfg.exclusive),
+            (Act::Exclusive, if direct { "No added delay" } else { "Shortest delay" }, delay.as_str(), self.app.cfg.exclusive),
             (Act::Autostart, "Start with Windows", "Opens in the tray when you sign in", self.app.autostart),
             (
                 Act::Lock,
@@ -860,18 +878,34 @@ impl Ui {
             let y = 80.0 + i as f32 * 80.0;
             g.left(title, &g.title, rect(44.0, y + 16.0, 700.0, 24.0), TEXT);
             g.left(help, &g.small, rect(44.0, y + 42.0, 800.0, 20.0), MUTED);
-            self.switch(g, 916.0, y + 28.0, act, on);
+            if act == Act::Exclusive
+                && let Some(label) = plugin
+            {
+                self.button(g, rect(if direct { 816.0 } else { 756.0 }, y + 24.0, 140.0, 32.0), label, Act::Plugin, false);
+            }
+            // the switch belongs to the app's own mixing, which the plug-in replaces
+            if act != Act::Exclusive || !direct {
+                self.switch(g, 916.0, y + 28.0, act, on);
+            }
             g.line(at(44.0, y + 80.0), at(956.0, y + 80.0), LINE);
         }
         g.left("Programs play into", &g.title, rect(44.0, 496.0, 500.0, 24.0), TEXT);
         g.left(
-            "Pick an output you do not use. It is muted while this app runs, and the mix goes to the headset",
+            if direct {
+                "With the plug-in, no second output is needed"
+            } else {
+                "Pick an output you do not use. It is muted while this app runs, and the mix goes to the headset"
+            },
             &g.small,
             rect(44.0, 522.0, 620.0, 20.0),
             MUTED,
         );
         let name = self.app.spare().map_or("None found".to_string(), |d| d.name.clone());
-        self.button(g, rect(676.0, 504.0, 280.0, 32.0), &name, Act::Spare, false);
+        if direct {
+            g.right("The headset", &g.body, rect(676.0, 504.0, 280.0, 32.0), SECOND);
+        } else {
+            self.button(g, rect(676.0, 504.0, 280.0, 32.0), &name, Act::Spare, false);
+        }
         g.left(&format!("Arctis {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 568.0, 100.0, 20.0), MUTED);
         g.left("Not affiliated with SteelSeries", &g.small, rect(120.0, 568.0, 400.0, 20.0), MUTED);
         self.notice(g, 600.0);
@@ -979,6 +1013,7 @@ impl Ui {
             Act::App(i) => return After::AppMenu(i),
             Act::More(c) => return After::MoreMenu(c),
             Act::Spare => return After::SpareMenu,
+            Act::Plugin => return After::Plugin,
             Act::Lock => {
                 self.app.toggle_lock();
                 return After::Nothing;

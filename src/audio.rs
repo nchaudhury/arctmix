@@ -447,7 +447,7 @@ impl<'a> Mixer<'a> {
                 }
             }
             strip.chain.run(buf);
-            strip.leveler.run(buf);
+            strip.leveler.run(buf, 96);
             let mut peak = 0f32;
             for (m, x) in out.iter_mut().zip(buf.iter()) {
                 strip.gain += (strip.want - strip.gain) * 0.002; // 5 ms glide, no zipper noise

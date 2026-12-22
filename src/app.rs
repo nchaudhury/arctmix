@@ -1,7 +1,9 @@
 //! Ties the parts together: owns the settings, the engine and the headset, and keeps them in step.
 use crate::audio::{CHANNELS, Engine};
 use crate::config::{Config, dial_moved};
+use crate::plugin::Plugin;
 use crate::route::{self, Borrowed, Device, Watch};
+use crate::setup::{self, Installed};
 use crate::{hid, route::Session};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -14,6 +16,12 @@ use windows::core::{HSTRING, Result, w};
 pub struct Row {
     pub name: String,
     pub channel: usize,
+}
+
+/// Sound that stays in Windows, where the plug-in works on it.
+struct Direct {
+    plugin: Plugin,
+    _watch: Option<Watch>,
 }
 
 /// Everything that exists only while sound runs through the app.
@@ -59,6 +67,16 @@ pub struct App {
     pub head: hid::State,
     pub headset: Option<hid::Headset>,
     running: Option<Running>,
+    /// In use instead of `running` when the plug-in is installed and works.
+    direct_sound: Option<Direct>,
+    /// Windows did not run the plug-in; not tried again until something changes.
+    plugin_failed: bool,
+    pub plugin: Installed,
+    /// The installer is at work.
+    pub installing: bool,
+    pub install_failed: bool,
+    /// Volume keys do nothing on the headset's own output, so the app must catch them.
+    pub wants_keys: bool,
     /// Puts everything back if this process dies without cleaning up. One lasts for the whole life of the app.
     guard: Option<std::process::Child>,
     /// Window and message for device notifications.
@@ -98,6 +116,12 @@ impl App {
             head: Default::default(),
             headset: None,
             running: None,
+            direct_sound: None,
+            plugin_failed: false,
+            plugin: Installed::No,
+            installing: false,
+            install_failed: false,
+            wants_keys: false,
             guard: None,
             notify: (0, 0),
             ticks: 0,
@@ -114,7 +138,14 @@ impl App {
     }
 
     pub fn running(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || self.direct_sound.is_some()
+    }
+    /// Whether programs play straight to the headset, with the plug-in doing the EQ.
+    pub fn direct_sound(&self) -> bool {
+        self.direct_sound.is_some()
+    }
+    pub fn headset_id(&self) -> Option<&str> {
+        self.headset_id.as_deref()
     }
     pub fn headset_found(&self) -> bool {
         self.headset_id.is_some()
@@ -133,11 +164,16 @@ impl App {
             if self.headset_id.is_none() || self.spares.is_empty() {
                 self.attach();
             }
+            self.plugin = self.headset_id.as_ref().map_or(Installed::No, |h| setup::installed(h));
+            if self.plugin == Installed::No {
+                self.direct_sound = None; // removed, or a Windows update put its own effect back
+            }
         }
         if self.gg {
-            self.running = None; // never play alongside GG
+            (self.running, self.direct_sound) = (None, None); // never play alongside GG
         }
         self.resume();
+        self.wants_keys = self.direct_sound() && route::default_device(eRender).ok() == self.headset_id;
         if let Some(m) = &self.mic {
             unsafe {
                 if let (Ok(v), Ok(q)) = (m.GetMasterVolumeLevelScalar(), m.GetMute()) {
@@ -162,13 +198,31 @@ impl App {
     /// What the pages show that only a tick can notice changing.
     fn shown(&self) -> impl PartialEq + use<> {
         let delay = self.delay().map(|(ms, exclusive)| (ms.round() as u32, exclusive));
-        (self.gg, self.running(), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found(), delay)
+        (
+            (self.gg, self.running(), self.direct_sound(), self.plugin, self.installing),
+            self.cfg.master,
+            self.master_muted,
+            self.mic_volume,
+            self.mic_muted,
+            self.headset_found(),
+            delay,
+        )
     }
 
     /// Starts the sound if it is off and everything it needs is there.
     fn resume(&mut self) {
-        if !self.gg
-            && self.running.is_none()
+        if self.gg || self.running() || self.installing {
+            return;
+        }
+        if self.plugin == Installed::Yes
+            && !self.plugin_failed
+            && let Some(headset) = self.headset_id.clone()
+        {
+            self.direct_sound = self.start_direct(&headset).ok();
+            self.plugin_failed = self.direct_sound.is_none();
+            self.sessions.clear();
+        }
+        if self.direct_sound.is_none()
             && let (Some(headset), Some(spare)) = (self.headset_id.clone(), self.spare().map(|d| d.id.clone()))
         {
             self.running = self.start(headset, spare).ok();
@@ -179,11 +233,22 @@ impl App {
 
     /// Starts again at once after a setting changed: waiting for the next tick leaves up to half a second unmixed.
     fn restart(&mut self) {
-        if self.running() {
+        if self.running.is_some() {
             self.running = None; // the old engine stops and gives the devices back before the new one borrows them
             self.resume();
             self.sync();
         }
+    }
+
+    fn start_direct(&self, headset: &str) -> Result<Direct> {
+        let plugin = Plugin::open(headset, &self.params())?;
+        if route::default_device(eRender).ok().as_deref() != Some(headset) {
+            route::set_default(headset)?;
+        }
+        if let Some(h) = &self.headset {
+            h.set(hid::Set::DialEvents(true));
+        }
+        Ok(Direct { plugin, _watch: Watch::new(headset, self.notify.0, self.notify.1).ok() })
     }
 
     fn start(&mut self, headset: String, spare: String) -> Result<Running> {
@@ -218,31 +283,48 @@ impl App {
         }
     }
 
-    /// Follows volume keys and new programs. Called twice a second and whenever Windows reports a change.
-    pub fn sync(&mut self) -> bool {
+    /// Takes over what volume keys did to the spare output. Returns whether anything changed.
+    fn follow_volume(&mut self) -> bool {
         let Some(run) = &self.running else { return false };
-        let mut changed = false;
         unsafe {
-            if let (Ok(v), Ok(muted)) = (run.spare.GetMasterVolumeLevelScalar(), run.spare.GetMute()) {
-                let moved = (v - self.cfg.master).abs() > 0.004;
-                if moved {
-                    if self.cfg.lock_volume {
-                        let _ = run.spare.SetMasterVolumeLevelScalar(self.cfg.master, &route::OURS);
-                    } else {
-                        self.cfg.set_master(v);
-                    }
-                }
-                // the spare output stays muted; a volume key that unmutes it is meant for us
-                if !muted.as_bool() {
-                    let _ = run.spare.SetMute(true, &route::OURS);
-                    self.master_muted = !moved && !self.master_muted;
-                }
-                if moved || !muted.as_bool() {
-                    run.engine().set(self.params());
-                    changed = true;
+            let (Ok(v), Ok(muted)) = (run.spare.GetMasterVolumeLevelScalar(), run.spare.GetMute()) else { return false };
+            let moved = (v - self.cfg.master).abs() > 0.004;
+            if moved {
+                if self.cfg.lock_volume {
+                    let _ = run.spare.SetMasterVolumeLevelScalar(self.cfg.master, &route::OURS);
+                } else {
+                    self.cfg.set_master(v);
                 }
             }
+            // the spare output stays muted; a volume key that unmutes it is meant for us
+            if !muted.as_bool() {
+                let _ = run.spare.SetMute(true, &route::OURS);
+                self.master_muted = !moved && !self.master_muted;
+            }
+            if moved || !muted.as_bool() {
+                self.apply();
+                return true;
+            }
         }
+        false
+    }
+
+    /// A volume key, caught because it has no effect on the headset's own output. `steps` is 0 for the mute key.
+    pub fn volume_key(&mut self, steps: i32) {
+        if steps == 0 {
+            self.toggle_master_mute();
+        } else if !self.cfg.lock_volume {
+            self.master_muted = false;
+            self.set_master(((self.cfg.master * 50.0).round() + steps as f32) / 50.0); // Windows' own step
+        }
+    }
+
+    /// Follows volume keys and new programs. Called twice a second and whenever Windows reports a change.
+    pub fn sync(&mut self) -> bool {
+        if !self.running() {
+            return false;
+        }
+        let mut changed = self.follow_volume();
         let now = route::sessions(&self.outputs);
         if now != self.sessions {
             // anything pinned to a Sonar device would play past us
@@ -256,24 +338,33 @@ impl App {
         }
         if changed {
             self.reroute();
-        } else {
+        } else if let Some(run) = &self.running {
             run.engine().route(self.routes.clone());
         }
         changed
     }
 
-    /// Rebuilds the program list and tells the engine who plays where.
+    /// Rebuilds the program list and tells the engine or the plug-in who plays where.
     fn reroute(&mut self) {
-        let Some(run) = &self.running else { return };
-        let ours: Vec<&Session> = self.sessions.iter().filter(|s| s.device == run.borrowed.spare).collect();
-        let pids: Vec<u32> = ours.iter().map(|s| s.pid).collect();
-        let top = route::topmost(&pids, &route::processes());
-        self.routes = ours.iter().filter(|s| top.contains(&s.pid)).map(|s| (s.pid, self.cfg.route(&s.name))).collect();
-        run.engine().route(self.routes.clone());
+        let Some(output) = self.running.as_ref().map(|r| r.borrowed.spare.clone()).or(self.headset_id.clone().filter(|_| self.direct_sound())) else {
+            return;
+        };
+        let ours: Vec<&Session> = self.sessions.iter().filter(|s| s.device == output).collect();
+        let mut routes: Vec<(u32, usize)> = ours.iter().map(|s| (s.pid, self.cfg.route(&s.name))).collect();
+        if let Some(d) = &self.direct_sound {
+            d.plugin.route(routes.clone());
+        }
+        if let Some(run) = &self.running {
+            let pids: Vec<u32> = ours.iter().map(|s| s.pid).collect();
+            let top = route::topmost(&pids, &route::processes());
+            routes.retain(|r| top.contains(&r.0));
+            run.engine().route(routes.clone());
+        }
+        self.routes = routes;
         self.apps.clear();
         self.direct.clear();
         for s in &self.sessions {
-            if s.device == run.borrowed.spare {
+            if s.device == output {
                 if !self.apps.iter().any(|a| a.name == s.name) {
                     self.apps.push(Row { name: s.name.clone(), channel: self.cfg.route(&s.name) });
                 }
@@ -301,6 +392,13 @@ impl App {
         self.restart();
     }
 
+    /// After the installer ran. Windows' sound services were restarted, so everything is opened again.
+    pub fn plugin_changed(&mut self, failed: bool) {
+        (self.installing, self.install_failed) = (false, failed);
+        self.reset();
+        self.tick();
+    }
+
     pub fn use_spare(&mut self, id: String) {
         // choosing the output already in use must not interrupt the sound
         let same = self.running.as_ref().is_some_and(|r| r.borrowed.spare == id);
@@ -313,6 +411,7 @@ impl App {
     /// After sleep, or when devices come and go: drop everything and find it again on the next tick.
     pub fn reset(&mut self) {
         (self.running, self.headset_id, self.mic, self.ticks) = (None, None, None, 0);
+        (self.direct_sound, self.plugin_failed) = (None, false);
         (self.outputs, self.spares) = (vec![], vec![]);
         if let Some(h) = &self.headset {
             h.reopen();
@@ -344,10 +443,17 @@ impl App {
         if let Some(r) = &self.running {
             r.engine().set(self.params());
         }
+        if let Some(d) = &self.direct_sound {
+            d.plugin.set(&self.params());
+        }
     }
 
     pub fn read_peaks(&mut self) {
-        let now = self.running.as_ref().map_or([0.0; CHANNELS], |r| r.engine().peaks());
+        let now = match (&self.running, &self.direct_sound) {
+            (Some(r), _) => r.engine().peaks(),
+            (_, Some(d)) => d.plugin.peaks(),
+            _ => [0.0; CHANNELS],
+        };
         for (p, n) in self.peaks.iter_mut().zip(now) {
             *p = n.max(*p * 0.82);
             if *p < 0.001 {
@@ -459,6 +565,21 @@ fn autostart(change: Option<bool>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_keys_move_the_master() {
+        let mut app = App::demo();
+        app.volume_key(-1);
+        assert_eq!((app.cfg.master, app.cfg.volume), (0.98, [0.98; CHANNELS]));
+        app.volume_key(0);
+        assert!(app.master_muted);
+        app.volume_key(1);
+        app.volume_key(1);
+        assert_eq!((app.cfg.master, app.master_muted), (1.0, false), "a volume key ends the mute, and 100% is the end");
+        app.toggle_lock();
+        app.volume_key(-1);
+        assert_eq!(app.cfg.master, 1.0);
+    }
 
     #[test]
     fn a_new_mouse_leaves_the_sound_alone() {
