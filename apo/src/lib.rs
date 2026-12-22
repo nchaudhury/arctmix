@@ -95,7 +95,7 @@ unsafe extern "system" fn process(p: *mut c_void, _: u32, input: *const *const A
     }
     o.u32ValidFrameCount = i.u32ValidFrameCount; o.u32BufferFlags = i.u32BufferFlags; s.frames += i.u32ValidFrameCount;
     if s.frames >= s.rate && s.rate > 0 {
-        if s.logged < 2 { log(format!("#{} hears {:.0} Hz, peak {:.4}, block {} frames, in place {}", s.id, s.crossings as f32 * s.rate as f32 / s.frames as f32, s.peak, i.u32ValidFrameCount, i.pBuffer == o.pBuffer)); }
+        if s.logged < 2 { log(format!("#{} hears {:.0} Hz, peak {:.6}, block {} frames, in place {}", s.id, s.crossings as f32 * s.rate as f32 / s.frames as f32, s.peak, i.u32ValidFrameCount, i.pBuffer == o.pBuffer)); }
         (s.frames, s.peak, s.crossings, s.logged) = (0, 0.0, 0, s.logged + 1);
     }
 }}
