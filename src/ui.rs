@@ -153,6 +153,8 @@ pub struct Ui {
     carry: Option<Carry>,
     /// How far from the knob's middle a slider was taken hold of.
     grab: f32,
+    /// Wheel movement not yet worth a step.
+    roll: f32,
     focus: Option<Act>,
     /// Headset values the user just picked, shown until the device confirms them.
     picked: [Option<(u8, std::time::Instant)>; FIELDS.len()],
@@ -357,6 +359,7 @@ impl Ui {
             held: None,
             carry: None,
             grab: 0.0,
+            roll: 0.0,
             focus: None,
             picked: [None; FIELDS.len()],
         }
@@ -1074,6 +1077,13 @@ impl Ui {
         }
     }
     pub fn wheel(&mut self, x: f32, y: f32, clicks: f32) {
+        // touchpads send fractions of a notch, too small to survive the rounding of the values
+        self.roll += clicks;
+        let clicks = self.roll.trunc();
+        self.roll -= clicks;
+        if clicks == 0.0 {
+            return;
+        }
         match self.find(x, y) {
             Some(Hot { act: Act::Point(i), .. }) if i != usize::MAX => {
                 self.point = i;
@@ -1335,6 +1345,18 @@ mod tests {
         ui.up(x, at(0.9));
         ui.down(x, at(0.5));
         assert!((ui.app.cfg.master - 0.5).abs() < 0.006, "the bare track still takes the fader there");
+    }
+
+    #[test]
+    fn a_touchpad_scrolls_a_fader_like_a_wheel() {
+        let mut ui = demo();
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Fader(2)).unwrap().r;
+        // two notches' worth, in the small pieces a precision touchpad sends
+        for _ in 0..16 {
+            ui.wheel(r.left + 5.0, r.top + 5.0, -15.0 / 120.0);
+        }
+        assert!((ui.app.cfg.volume[2] - 0.66).abs() < 1e-6, "{}", ui.app.cfg.volume[2]);
     }
 
     #[test]
