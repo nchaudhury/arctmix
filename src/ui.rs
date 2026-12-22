@@ -151,6 +151,10 @@ pub struct Ui {
     hover: Option<Act>,
     held: Option<Hot>,
     carry: Option<Carry>,
+    /// How far from the knob's middle a slider was taken hold of.
+    grab: f32,
+    /// Wheel movement not yet worth a step.
+    roll: f32,
     focus: Option<Act>,
     /// Headset values the user just picked, shown until the device confirms them.
     picked: [Option<(u8, std::time::Instant)>; FIELDS.len()],
@@ -354,6 +358,8 @@ impl Ui {
             hover: None,
             held: None,
             carry: None,
+            grab: 0.0,
+            roll: 0.0,
             focus: None,
             picked: [None; FIELDS.len()],
         }
@@ -579,7 +585,9 @@ impl Ui {
                 let y = top + len * i as f32 / 4.0;
                 g.line(at(x + 52.0, y), at(x + 60.0, y), LINE);
             }
-            g.fill(rect(x + 74.0, top, 4.0, len), 2.0, LINE);
+            // the master is a ceiling: a channel's track ends where its fader has to stop
+            let ceiling = if master || mic { 1.0 } else { self.app.cfg.master };
+            g.fill(rect(x + 74.0, top + (1.0 - ceiling) * len, 4.0, ceiling * len), 2.0, LINE);
             let y = top + (1.0 - v) * len;
             // live level, on a 60 dB scale; the microphone goes straight to programs, so it has none
             if !mic {
@@ -594,7 +602,8 @@ impl Ui {
             g.fill(cap, 5.0, if over { TEXT } else { 0xd2d2d6 });
             g.line(at(x + 68.0, y), at(x + 84.0, y), MUTED);
 
-            g.mid(&format!("{:.0}%", v * 100.0), &g.mono, rect(x, 356.0, 152.0, 24.0), if muted { MUTED } else { TEXT });
+            let max = if ceiling < 1.0 && v >= ceiling { " max" } else { "" };
+            g.mid(&format!("{:.0}%{max}", v * 100.0), &g.mono, rect(x, 356.0, 152.0, 24.0), if muted { MUTED } else { TEXT });
             let r = rect(x + 56.0, 384.0, 40.0, 32.0);
             let over = self.hot(r, mute, Drag::Click);
             g.fill(r, 8.0, if over { LINE } else { RAISED });
@@ -649,13 +658,21 @@ impl Ui {
         g.right("Game", &g.body, rect(140.0, 560.0, 60.0, 80.0), SECOND);
         self.slider(g, 224.0, 600.0, 400.0, Act::ChatMix, 0.5);
         g.left("Chat", &g.body, rect(648.0, 560.0, 60.0, 80.0), SECOND);
-        let (line, color) = match self.app.direct.first() {
-            Some(name) => (format!("{name} skips the mixer. Set its output to Default"), WARN),
-            None if !self.app.running() => ("Starting".into(), MUTED),
-            None if self.app.head.power == Power::Off => ("Headset off, playing to line out".into(), MUTED),
-            None => ("Playing to the headset".into(), MUTED),
+        let status = |y, h| rect(736.0, y, 220.0, h);
+        // two lines, so that a long name can never push the advice out of sight
+        if let Some(name) = self.app.direct.first() {
+            g.right(&format!("{name} skips the mixer"), &g.small, status(580.0, 20.0), WARN);
+            g.right("Set its output to Default", &g.small, status(600.0, 20.0), WARN);
+            return;
+        }
+        let line = if !self.app.running() {
+            "Starting"
+        } else if self.app.head.power == Power::Off {
+            "Headset off, playing to line out"
+        } else {
+            "Playing to the headset"
         };
-        g.right(&line, &g.small, rect(736.0, 560.0, 220.0, 80.0), color);
+        g.right(line, &g.small, status(560.0, 80.0), MUTED);
     }
 
     fn equalizer(&mut self, g: &Gfx) {
@@ -978,8 +995,8 @@ impl Ui {
     fn drag_to(&mut self, h: Hot, x: f32, y: f32) {
         match h.drag {
             Drag::Click => {}
-            Drag::Across => self.set_value(h.act, (x - h.r.left - 8.0) / (h.r.right - h.r.left - 16.0)),
-            Drag::Up => self.set_value(h.act, 1.0 - (y - h.r.top - 12.0) / (h.r.bottom - h.r.top - 24.0)),
+            Drag::Across => self.set_value(h.act, (x - self.grab - h.r.left - 8.0) / (h.r.right - h.r.left - 16.0)),
+            Drag::Up => self.set_value(h.act, 1.0 - (y - self.grab - h.r.top - 12.0) / (h.r.bottom - h.r.top - 24.0)),
             Drag::Graph => {
                 self.set_value(Act::Freq, (x - GRAPH.left) / (GRAPH.right - GRAPH.left));
                 let gain = (0.5 - (y - GRAPH.top) / (GRAPH.bottom - GRAPH.top)) * 2.0 * SPAN;
@@ -997,7 +1014,17 @@ impl Ui {
             } // empty graph area
             self.point = i; // the point moves only once the mouse does
         } else if h.drag != Drag::Click {
-            self.drag_to(h, x, y);
+            // a press on the knob only takes hold of it: a jump there could pull every channel down with the master
+            let p = self.value(h.act).clamp(0.0, 1.0);
+            let off = match h.drag {
+                Drag::Up => y - (h.r.bottom - 12.0 - p * (h.r.bottom - h.r.top - 24.0)),
+                _ => x - (h.r.left + 8.0 + p * (h.r.right - h.r.left - 16.0)),
+            };
+            let on_knob = off.abs() <= 9.0;
+            self.grab = if on_knob { off } else { 0.0 };
+            if !on_knob {
+                self.drag_to(h, x, y);
+            }
         }
         if let Act::App(i) = h.act {
             self.carry = self.app.apps.get(i).map(|a| Carry { app: a.name.clone(), from: (x, y), at: None });
@@ -1061,6 +1088,13 @@ impl Ui {
         }
     }
     pub fn wheel(&mut self, x: f32, y: f32, clicks: f32) {
+        // touchpads send fractions of a notch, too small to survive the rounding of the values
+        self.roll += clicks;
+        let clicks = self.roll.trunc();
+        self.roll -= clicks;
+        if clicks == 0.0 {
+            return;
+        }
         match self.find(x, y) {
             Some(Hot { act: Act::Point(i), .. }) if i != usize::MAX => {
                 self.point = i;
@@ -1074,6 +1108,10 @@ impl Ui {
             }
             _ => {}
         }
+    }
+    /// The control the keyboard is on; none once the mouse has been used.
+    pub fn focused(&self) -> Option<D2D_RECT_F> {
+        self.hots.iter().find(|h| Some(h.act) == self.focus).map(|h| h.r)
     }
     /// Tab moves, Space or Enter presses, arrows change the focused control.
     pub fn key(&mut self, key: u16, shift: bool) -> After {
@@ -1308,6 +1346,58 @@ mod tests {
     }
 
     #[test]
+    fn taking_hold_of_a_knob_does_not_move_it() {
+        let mut ui = demo();
+        ui.app.set_master(0.8);
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Master).unwrap().r;
+        let (x, track) = (r.left + 30.0, r.bottom - r.top - 24.0);
+        let at = |v: f32| r.bottom - 12.0 - v * track;
+        ui.down(x, at(0.8) + 7.0);
+        assert_eq!((ui.app.cfg.master, ui.app.cfg.volume[1]), (0.8, 0.8), "a press low on the knob pulls nothing down");
+        ui.moved(x, at(0.9) + 7.0);
+        assert!((ui.app.cfg.master - 0.9).abs() < 0.006, "it then follows the hand: {}", ui.app.cfg.master);
+        ui.up(x, at(0.9));
+        ui.down(x, at(0.5));
+        assert!((ui.app.cfg.master - 0.5).abs() < 0.006, "the bare track still takes the fader there");
+    }
+
+    #[test]
+    fn a_touchpad_scrolls_a_fader_like_a_wheel() {
+        let mut ui = demo();
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Fader(2)).unwrap().r;
+        // two notches' worth, in the small pieces a precision touchpad sends
+        for _ in 0..16 {
+            ui.wheel(r.left + 5.0, r.top + 5.0, -15.0 / 120.0);
+        }
+        assert!((ui.app.cfg.volume[2] - 0.66).abs() < 1e-6, "{}", ui.app.cfg.volume[2]);
+    }
+
+    #[test]
+    fn a_channel_track_ends_where_the_master_stops_the_fader() {
+        let mut ui = demo();
+        ui.app.set_master(0.4);
+        let (w, _, px) = draw(&mut ui);
+        // near the top of the track of strip n, where no knob is
+        let top_of_track = |n: usize| px[252 * w + ((strip(n).left + 76.0) * 1.5) as usize];
+        assert_eq!([top_of_track(0), top_of_track(4), top_of_track(5)], [LINE, CARD, LINE], "master, a channel, the microphone");
+    }
+
+    #[test]
+    fn the_advice_about_a_skipping_program_is_never_cut_off() {
+        let mut ui = demo();
+        let mut second_line = |name: &str| {
+            ui.app.direct = vec![name.into()];
+            let (w, _, px) = draw(&mut ui);
+            (900..930).flat_map(|y| px[y * w + 1104..y * w + 1434].to_vec()).collect::<Vec<u32>>()
+        };
+        let short = second_line("vlc");
+        assert!(short.iter().any(|p| *p != CARD));
+        assert!(short == second_line("SomeVeryLongProgramName-Win64-Shipping"), "the advice must not depend on the name");
+    }
+
+    #[test]
     fn keyboard_reaches_and_moves_every_slider() {
         let mut ui = demo();
         draw(&mut ui);
@@ -1320,5 +1410,8 @@ mod tests {
         assert_eq!(ui.focus, Some(Act::ChatMix));
         ui.key(0x27, false);
         assert!(ui.app.cfg.chatmix > 0.0);
+        assert!(ui.focused().is_some_and(|r| r.top > 560.0), "menus open at the focused control");
+        ui.down(500.0, 70.0);
+        assert!(ui.focused().is_none(), "and at the mouse again once it is used");
     }
 }

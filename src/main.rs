@@ -61,18 +61,23 @@ fn open(hwnd: HWND) {
     }
 }
 
-fn menu(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize {
+/// Opens at the mouse, unless a place is given.
+fn menu(hwnd: HWND, items: &[(usize, &str, bool)], place: Option<POINT>) -> usize {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return 0 };
         for (id, text, checked) in items {
             let _ = if text.is_empty() {
                 AppendMenuW(m, MF_SEPARATOR, 0, None)
             } else {
-                AppendMenuW(m, if *checked { MF_CHECKED } else { MF_STRING }, *id, &HSTRING::from(*text))
+                // a single & would be swallowed as the mark for a shortcut letter
+                AppendMenuW(m, if *checked { MF_CHECKED } else { MF_STRING }, *id, &HSTRING::from(text.replace('&', "&&")))
             };
         }
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
+        let p = place.unwrap_or_else(|| {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            p
+        });
         let _ = SetForegroundWindow(hwnd); // otherwise the menu stays open after a click elsewhere
         let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None);
         let _ = DestroyMenu(m);
@@ -81,9 +86,16 @@ fn menu(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize {
 }
 
 fn after(hwnd: HWND, a: After) {
+    // opened from the keyboard, a menu belongs under its control, not wherever the mouse was left
+    let place = with(|u| u.focused()).flatten().map(|r| unsafe {
+        let s = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let mut p = POINT { x: (r.left * s) as i32, y: (r.bottom * s) as i32 };
+        let _ = ClientToScreen(hwnd, &mut p);
+        p
+    });
     let numbered = |names: &[String], checked: Option<usize>| {
         let items: Vec<(usize, &str, bool)> = names.iter().enumerate().map(|(i, n)| (i + 1, n.as_str(), Some(i) == checked)).collect();
-        menu(hwnd, &items).checked_sub(1)
+        menu(hwnd, &items, place).checked_sub(1)
     };
     let choose_channel = |name: String, at: usize| {
         if let Some(c) = numbered(&config::NAMES.map(String::from), Some(at)) {
@@ -121,7 +133,7 @@ fn tray_menu(hwnd: HWND) {
         items.extend([(10, "Noise cancelling off", anc == 0), (11, "Transparency", anc == 1), (12, "Noise cancelling on", anc == 2), (0, "", false)]);
     }
     items.extend([(2, "Lock volume at 100%", lock), (0, "", false), (3, "Quit", false)]);
-    match menu(hwnd, &items) {
+    match menu(hwnd, &items, None) {
         1 => open(hwnd),
         2 => {
             with(|u| u.app.toggle_lock());
