@@ -15,7 +15,7 @@ One portable exe under 1 MB, written in Rust. No installer, no driver, no accoun
 - **Lock volume at 100%**: sets the master and all channels to 100%, and volume keys and other programs cannot change it
 - **10-point parametric EQ** per channel, plus bass, voice, treble, volume boost and smart volume
 - **Headset settings**: noise cancelling and transparency, sidetone, gain, microphone level, mute light, auto power-off, wireless mode, output, screen and Bluetooth options
-- **Tray icon** that fills with the headset battery, with quick noise cancelling controls
+- **Tray icon** that shows the headset battery percentage, with quick noise cancelling controls
 - Starts with Windows, and reconnects after sleep
 
 ## What you need

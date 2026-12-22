@@ -34,6 +34,8 @@ pub enum Set {
     Anc(u8),
     /// Makes the base station's dial report ChatMix turns. Not saved to the device.
     DialEvents(bool),
+    /// Game, chat: moves the base station's own ChatMix position. Not saved, and not reported back as a turn.
+    ChatMix([u8; 2]),
 }
 
 impl Set {
@@ -57,6 +59,10 @@ impl Set {
             Output(v) => (0x43, v.clamp(1, 2)),
             Anc(v) => (0xbd, v.min(2)),
             DialEvents(v) => (0x49, v as u8),
+            ChatMix([game, chat]) => {
+                r[3] = chat.min(100);
+                (0x45, game.min(100))
+            }
         };
         (r[1], r[2]) = (op, v);
         r
@@ -97,6 +103,8 @@ pub struct State {
     pub output: u8,
     /// Game, chat: one side is always 100.
     pub chatmix: [u8; 2],
+    /// Counts turns of the dial, to tell them from a position that was only read or that this app set.
+    pub dial_turns: u32,
     pub oled_dim: u8,
     pub oled_brightness: u8,
     pub home_screen: u8,
@@ -134,7 +142,7 @@ impl State {
             (6, 0x80) => (self.oled_dim, self.oled_brightness, self.home_screen) = (r[2], r[3], r[5]),
             (7, 0x25) => self.volume = r[2],
             (7, 0x27) => self.gain = r[2],
-            (7, 0x45) => self.chatmix = [r[2], r[3]],
+            (7, 0x45) => (self.chatmix, self.dial_turns) = ([r[2], r[3]], self.dial_turns + 1),
             (7, 0xbb) => self.mic_muted = r[2] == 1,
             (7, 0xbd) => self.anc = r[2],
             (7, 0xb9) => self.transparency = r[2],
@@ -347,6 +355,8 @@ fn session(rx: &Receiver<Msg>, wake: HANDLE, state: &mut State, changed: &impl F
         let before = *state;
         match unsafe { WaitForMultipleObjects(&[wake, cmd.ready.0, events.ready.0], false, wait) } {
             WAIT_OBJECT_0 => {
+                // only the newest position counts: writing every step of a drag would lag behind the mouse
+                let mut mix = None;
                 while let Ok(m) = rx.try_recv() {
                     match m {
                         Msg::Quit | Msg::Reopen => {
@@ -356,6 +366,7 @@ fn session(rx: &Receiver<Msg>, wake: HANDLE, state: &mut State, changed: &impl F
                             }
                             return Ok(matches!(m, Msg::Quit));
                         }
+                        Msg::Set(s @ Set::ChatMix(_)) => mix = Some(s),
                         Msg::Set(s) => {
                             cmd.write(&s.report())?;
                             std::thread::sleep(Duration::from_millis(50));
@@ -365,6 +376,10 @@ fn session(rx: &Receiver<Msg>, wake: HANDLE, state: &mut State, changed: &impl F
                             }
                         }
                     }
+                }
+                if let Some(s) = mix {
+                    cmd.write(&s.report())?;
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
             w if w.0 == 1 => {
@@ -435,6 +450,7 @@ mod tests {
                 Output(v),
                 Anc(v),
                 DialEvents(v & 1 == 1),
+                ChatMix([v, 255 - v]),
             ] {
                 let r = s.report();
                 assert_eq!(r[0], 6);
@@ -468,5 +484,54 @@ mod tests {
     fn encodes_documented_reports() {
         assert_eq!(Set::Anc(2).report()[..4], [6, 0xbd, 2, 0]);
         assert_eq!(Set::AutoOff(6).report()[..3], [6, 0xc1, 6]);
+        assert_eq!(Set::ChatMix([50, 100]).report()[..5], [6, 0x45, 50, 100, 0]);
+    }
+
+    #[test]
+    fn only_the_dial_counts_as_a_turn() {
+        let mut s = State::default();
+        let mut read = [0; 64];
+        (read[0], read[1], read[20], read[21]) = (6, 0x20, 50, 100);
+        assert!(s.apply(&read));
+        assert_eq!((s.chatmix, s.dial_turns), ([50, 100], 0));
+        assert!(s.apply(&report("07 45 64 5b")));
+        assert_eq!((s.chatmix, s.dial_turns), ([100, 91], 1));
+    }
+
+    /// Writes every ChatMix step to the real base station, reads each back, then restores the position.
+    #[test]
+    #[ignore = "needs the base station"]
+    fn live_chatmix_position_can_be_set() {
+        let mut cmd = Port::open("col01").unwrap();
+        let mut events = Port::open("col02").unwrap();
+        let mut read = |set: Option<[u8; 2]>| {
+            if let Some(v) = set {
+                cmd.write(&Set::ChatMix(v).report()).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let mut q = [0; 64];
+            (q[0], q[1]) = (6, 0x20);
+            cmd.write(&q).unwrap();
+            loop {
+                assert_eq!(unsafe { WaitForMultipleObjects(&[cmd.ready.0], false, 1000) }, WAIT_OBJECT_0, "no reply");
+                let r = cmd.take().unwrap();
+                if r[1] == 0x20 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    return [r[20], r[21]];
+                }
+            }
+        };
+        let was = read(None);
+        let got: Vec<_> = (-12..=12).map(|i| crate::config::chatmix_to_dial(i as f32 / 12.0)).map(|v| (v, read(Some(v)))).collect();
+        let back = read(Some(crate::config::chatmix_to_dial(crate::config::dial_to_chatmix(was))));
+        println!("was {was:?}, back {back:?}\n{got:?}");
+        let mut echoes = 0;
+        while unsafe { WaitForMultipleObjects(&[events.ready.0], false, 200) } == WAIT_OBJECT_0 {
+            echoes += (events.take().unwrap()[1] == 0x45) as u32;
+        }
+        println!("echoed as turns: {echoes}");
+        assert_eq!(back, was);
+        assert!(got.iter().all(|(v, r)| v.iter().zip(r).all(|(a, b)| a.abs_diff(*b) <= 1)));
+        assert_eq!(echoes, 0);
     }
 }
