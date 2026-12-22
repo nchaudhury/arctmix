@@ -161,7 +161,7 @@ pub struct Limiter {
     target: f32,
 }
 
-const LOOK: usize = 144; // 1.5 ms at 96 kHz
+pub const LOOK: usize = 48; // 0.5 ms at 96 kHz
 const CEILING: f32 = 0.985;
 
 impl Default for Limiter {
@@ -183,7 +183,7 @@ impl Limiter {
                 self.target += (1.0 - self.target) * 0.0002;
             }
             // reaches the target to within 0.1 % inside the look-ahead window
-            self.gain += (self.target - self.gain) * if self.target < self.gain { 0.05 } else { 0.001 };
+            self.gain += (self.target - self.gain) * if self.target < self.gain { 0.14 } else { 0.001 };
             let out = std::mem::replace(&mut self.delay[self.pos], *f);
             self.pos = (self.pos + 1) % LOOK;
             *f = out.map(|x| (x * self.gain).clamp(-1.0, 1.0));

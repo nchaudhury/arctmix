@@ -48,6 +48,8 @@ pub struct App {
     pub mic_muted: bool,
     pub master_muted: bool,
     sessions: Vec<Session>,
+    /// What the engine should be playing. Sent again on every tick, because it drops programs that failed to open.
+    routes: Vec<(u32, usize)>,
     pub apps: Vec<Row>,
     /// Programs that chose the headset themselves, so their sound cannot be routed.
     pub direct: Vec<String>,
@@ -85,6 +87,7 @@ impl App {
             mic_muted: false,
             master_muted: false,
             sessions: vec![],
+            routes: vec![],
             apps: vec![],
             direct: vec![],
             peaks: [0.0; CHANNELS],
@@ -135,6 +138,7 @@ impl App {
         {
             self.running = self.start(headset, spare).ok();
             self.sessions.clear();
+            self.routes.clear();
         }
         if let Some(m) = &self.mic {
             unsafe {
@@ -144,6 +148,13 @@ impl App {
             }
         }
         let changed = self.sync();
+        // for bug reports: set ARCTIS_LOG to a file to follow the delay
+        if let (Some(path), Some((ms, exclusive))) = (std::env::var_os("ARCTIS_LOG"), self.delay()) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+                let _ = writeln!(f, "{ms:.1} ms, {}", if exclusive { "exclusive" } else { "shared" });
+            }
+        }
         if self.cfg != self.saved && self.cfg.save().is_ok() {
             self.saved = self.cfg.clone();
         }
@@ -151,7 +162,7 @@ impl App {
     }
 
     fn start(&self, headset: String, spare: String) -> Result<Running> {
-        let engine = Engine::start(headset.clone(), self.params())?;
+        let engine = Engine::start(headset.clone(), self.params(), self.cfg.exclusive)?;
         let volume = route::volume(&spare)?;
         let borrowed = Borrowed::begin(&spare, &headset)?;
         let running = Running { engine: Some(engine), _watch: Watch::new(&spare, self.notify.0, self.notify.1).ok(), spare: volume, borrowed };
@@ -220,6 +231,8 @@ impl App {
         }
         if changed {
             self.reroute();
+        } else {
+            run.engine().route(self.routes.clone());
         }
         changed
     }
@@ -230,7 +243,8 @@ impl App {
         let ours: Vec<&Session> = self.sessions.iter().filter(|s| s.device == run.borrowed.spare).collect();
         let pids: Vec<u32> = ours.iter().map(|s| s.pid).collect();
         let top = route::topmost(&pids, &route::processes());
-        run.engine().route(ours.iter().filter(|s| top.contains(&s.pid)).map(|s| (s.pid, self.cfg.route(&s.name))).collect());
+        self.routes = ours.iter().filter(|s| top.contains(&s.pid)).map(|s| (s.pid, self.cfg.route(&s.name))).collect();
+        run.engine().route(self.routes.clone());
         self.apps.clear();
         self.direct.clear();
         for s in &self.sessions {
@@ -247,6 +261,15 @@ impl App {
     pub fn send_app(&mut self, name: &str, channel: usize) {
         self.cfg.set_route(name, channel);
         self.reroute();
+    }
+
+    /// Measured delay in ms, and whether the headset is used exclusively.
+    pub fn delay(&self) -> Option<(f32, bool)> {
+        self.running.as_ref()?.engine().delay()
+    }
+    pub fn toggle_exclusive(&mut self) {
+        self.cfg.exclusive ^= true;
+        self.running = None; // the next tick starts in the other mode
     }
 
     pub fn use_spare(&mut self, id: String) {

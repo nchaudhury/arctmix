@@ -11,6 +11,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{HRESULT, HSTRING, Interface, Ref, Result, implement, w};
@@ -18,12 +19,15 @@ use windows::core::{HRESULT, HSTRING, Interface, Ref, Result, implement, w};
 pub const CHANNELS: usize = 4;
 /// Source frames consumed per output frame.
 const RATIO: f64 = 48_000.0 / RATE;
-/// Source frames left in each lane after a read: 6 ms to start with. A lane that runs dry widens its own
-/// margin, so a PC that delivers late pays with a little delay instead of repeated clicks.
-const MARGIN: usize = 288;
+/// Windows hands over each program's sound in 10 ms packets.
+const PACKET: usize = 480;
 const MAX_MARGIN: usize = 1200;
-/// Frames queued on the output: one 10 ms period plus 3 ms for scheduling.
+/// Frames queued on a shared output: one 10 ms period plus 3 ms for scheduling.
 const QUEUE: u32 = 1248;
+/// Exclusive buffer lengths to try, in ms. The headset takes 3; a PC that misses deadlines moves up.
+const PERIODS: [u32; 4] = [3, 4, 5, 10];
+/// Frames of slack for late wake-ups, at 48 kHz.
+const SLACK: usize = 72;
 const IDLE: Duration = Duration::from_secs(10);
 
 /// What the audio thread applies to one channel.
@@ -57,6 +61,12 @@ struct Shared {
     dirty: AtomicBool,
     quit: AtomicBool,
     peaks: [AtomicU32; CHANNELS],
+    /// Use the headset exclusively, bypassing Windows' mixer.
+    exclusive: AtomicBool,
+    /// Index into PERIODS.
+    period: AtomicU32,
+    /// Measured delay in tenths of a millisecond, 0 while unknown.
+    delay: AtomicU32,
 }
 
 /// The running engine. Dropping it stops the audio.
@@ -67,9 +77,9 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(output: String, params: Vec<Params>) -> Result<Self> {
+    pub fn start(output: String, params: Vec<Params>, exclusive: bool) -> Result<Self> {
         let wake = unsafe { CreateEventW(None, false, false, None)? }.0 as usize;
-        let shared = Arc::new(Shared { params: Mutex::new(params), dirty: true.into(), ..Default::default() });
+        let shared = Arc::new(Shared { params: Mutex::new(params), dirty: true.into(), exclusive: exclusive.into(), ..Default::default() });
         let s = shared.clone();
         let thread = std::thread::Builder::new()
             .name("audio".into())
@@ -124,6 +134,11 @@ impl Engine {
         *now = routes;
         drop(now);
         self.nudge();
+    }
+    /// Milliseconds from a program's sound leaving Windows to the headset, and whether the output is exclusive.
+    pub fn delay(&self) -> Option<(f32, bool)> {
+        let d = self.shared.delay.load(Ordering::Relaxed);
+        (d > 0).then(|| (d as f32 / 10.0, self.shared.exclusive.load(Ordering::Relaxed)))
     }
     /// Highest level per channel since the last call, 0..1.
     pub fn peaks(&self) -> [f32; CHANNELS] {
@@ -212,7 +227,7 @@ impl Sinc {
 /// Buffers one program and plays it at the output's clock.
 struct Lane {
     margin: usize,
-    /// Output blocks since this lane ran dry.
+    /// Output frames since this lane ran dry.
     dry: u32,
     /// How often data came late. The first times are forgiven: the start of a stream is always uneven.
     late: u32,
@@ -232,9 +247,9 @@ impl Lane {
     fn mix_into(&mut self, out: &mut [[f32; 2]], sinc: &Sinc) -> bool {
         let need = (out.len() as f64 * RATIO) as usize;
         if !self.playing {
-            self.dry = self.dry.saturating_add(1);
+            self.dry = self.dry.saturating_add(out.len() as u32);
             // full again within about 100 ms: the data was late. Longer means the program had stopped
-            if self.dry <= 10 && self.ring.len() >= need {
+            if self.dry <= 9600 && self.ring.len() >= need {
                 self.late += 1;
                 if self.late > 2 {
                     self.margin = (self.margin * 3 / 2).min(MAX_MARGIN);
@@ -291,10 +306,53 @@ impl Lane {
     }
 }
 
+/// The margin a lane starts with: enough for the reads that happen between two packets, plus slack.
+fn margin_for(need: usize) -> usize {
+    PACKET.div_ceil(need) * need + TAPS + SLACK - need
+}
+
+/// Halves the rate for the exclusive output. Flat to 20 kHz, 0.4 ms long.
+struct Half {
+    taps: Vec<f32>,
+    past: Vec<[f32; 2]>,
+}
+impl Half {
+    const LEN: usize = 79;
+    fn new() -> Self {
+        use std::f64::consts::PI;
+        let mid = (Self::LEN / 2) as f64;
+        let mut taps: Vec<f64> = (0..Self::LEN)
+            .map(|i| {
+                let x = i as f64 - mid;
+                let sinc = if x == 0.0 { 0.5 } else { (PI * x / 2.0).sin() / (PI * x) };
+                let w = 2.0 * PI * i as f64 / (Self::LEN - 1) as f64;
+                sinc * (0.42 - 0.5 * w.cos() + 0.08 * (2.0 * w).cos())
+            })
+            .collect();
+        let sum: f64 = taps.iter().sum();
+        taps.iter_mut().for_each(|t| *t /= sum);
+        Self { taps: taps.into_iter().map(|t| t as f32).collect(), past: vec![[0.0; 2]; Self::LEN - 1] }
+    }
+    fn run(&mut self, x: &[[f32; 2]], mut put: impl FnMut([f32; 2])) {
+        self.past.extend_from_slice(x);
+        for at in (0..x.len()).step_by(2) {
+            let mut acc = [0f32; 2];
+            for (t, f) in self.taps.iter().zip(&self.past[at..]) {
+                acc[0] += f[0] * t;
+                acc[1] += f[1] * t;
+            }
+            put(acc);
+        }
+        self.past.drain(..x.len());
+    }
+}
+
 struct Input {
     tap: Tap,
     channel: usize,
     lane: Lane,
+    /// When the newest buffered frame left Windows, in 100 ns units.
+    newest: u64,
 }
 impl Drop for Input {
     fn drop(&mut self) {
@@ -312,7 +370,276 @@ struct Strip {
     want: f32,
 }
 
+/// Everything between the recordings and the output buffer.
+struct Mixer<'a> {
+    s: &'a Shared,
+    sinc: Sinc,
+    limiter: Limiter,
+    strips: [Strip; CHANNELS],
+    inputs: Vec<Input>,
+    lane: Vec<[f32; 2]>,
+    playing: bool,
+    loud: Instant,
+    /// Margin for new lanes.
+    margin: usize,
+}
+
+impl<'a> Mixer<'a> {
+    fn new(s: &'a Shared, margin: usize) -> Self {
+        s.dirty.store(true, Ordering::Release);
+        s.delay.store(0, Ordering::Relaxed);
+        Self {
+            s,
+            sinc: Sinc::new(),
+            limiter: Limiter::default(),
+            strips: Default::default(),
+            inputs: vec![],
+            lane: vec![],
+            playing: false,
+            loud: Instant::now(),
+            margin,
+        }
+    }
+
+    /// Takes over changed settings and routes, then empties every recording into its lane.
+    fn collect(&mut self) {
+        let s = self.s;
+        if s.dirty.swap(false, Ordering::Acquire) {
+            for (i, p) in self.strips.iter_mut().zip(s.params.lock().unwrap().iter()) {
+                i.chain.set(p.bands.iter().copied());
+                i.leveler.amount = p.level;
+                i.want = p.gain;
+            }
+            let routes = s.routes.lock().unwrap().clone();
+            let margin = self.margin;
+            self.inputs.extend(s.opened.lock().unwrap().drain(..).map(|tap| Input { tap, channel: 0, lane: Lane::new(margin), newest: 0 }));
+            self.inputs.retain_mut(|i| match routes.iter().find(|r| r.0 == i.tap.pid) {
+                Some(r) => {
+                    i.channel = r.1;
+                    true
+                }
+                None => false,
+            });
+        }
+        let (playing, loud) = (self.playing, &mut self.loud);
+        self.inputs.retain_mut(|i| {
+            // one program failing must not silence the others; the next scan opens it again
+            let ok = unsafe { read(i, playing, loud) }.is_ok();
+            if !ok {
+                s.routes.lock().unwrap().retain(|r| r.0 != i.tap.pid);
+            }
+            ok
+        });
+    }
+
+    /// `ahead` is how long, in ms, a frame written now waits before the headset gets it.
+    fn render(&mut self, out: &mut [[f32; 2]], ahead: f64) {
+        out.fill([0.0; 2]);
+        self.lane.resize(out.len(), [0.0; 2]);
+        let mut oldest = u64::MAX;
+        for (c, strip) in self.strips.iter_mut().enumerate() {
+            let buf = &mut self.lane[..];
+            buf.fill([0.0; 2]);
+            for i in self.inputs.iter_mut().filter(|i| i.channel == c) {
+                let waiting = i.lane.ring.len() as u64 * 10_000_000 / 48_000;
+                if i.lane.mix_into(buf, &self.sinc) && i.newest > 0 {
+                    oldest = oldest.min(i.newest.saturating_sub(waiting));
+                }
+            }
+            strip.chain.run(buf);
+            strip.leveler.run(buf);
+            let mut peak = 0f32;
+            for (m, x) in out.iter_mut().zip(buf.iter()) {
+                strip.gain += (strip.want - strip.gain) * 0.002; // 5 ms glide, no zipper noise
+                for k in 0..2 {
+                    let y = x[k] * strip.gain;
+                    peak = peak.max(y.abs());
+                    m[k] += y;
+                }
+            }
+            self.s.peaks[c].fetch_max(peak.to_bits(), Ordering::Relaxed); // positive floats order like their bits
+        }
+        self.limiter.run(out);
+        if oldest != u64::MAX {
+            // filters: half the interpolator, the limiter's look-ahead
+            let filters = TAPS as f64 / 2.0 / 48.0 + crate::dsp::LOOK as f64 / 96.0;
+            let ms = now_100ns().saturating_sub(oldest) as f64 / 1e4 + ahead + filters;
+            let old = self.s.delay.load(Ordering::Relaxed) as f64 / 10.0;
+            let smooth = if old == 0.0 { ms } else { old + (ms - old) * 0.02 };
+            self.s.delay.store((smooth * 10.0).clamp(1.0, 9999.0) as u32, Ordering::Relaxed);
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        self.inputs.iter().any(|i| !i.lane.ring.is_empty())
+    }
+    /// True once nothing was audible for a while: stopping the output lets the headset power off.
+    fn idle(&self) -> bool {
+        self.loud.elapsed() > IDLE
+    }
+    fn rest(&mut self) {
+        self.playing = false;
+        self.inputs.iter_mut().for_each(|i| i.lane = Lane::new(i.lane.margin));
+    }
+}
+
+fn now_100ns() -> u64 {
+    let (mut t, mut f) = (0i64, 0i64);
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut t);
+        let _ = QueryPerformanceFrequency(&mut f);
+    }
+    (t as i128 * 10_000_000 / f.max(1) as i128) as u64
+}
+
+unsafe fn read(i: &mut Input, playing: bool, loud: &mut Instant) -> Result<()> {
+    unsafe {
+        while i.tap.capture.GetNextPacketSize()? > 0 {
+            let (mut data, mut frames, mut flags, mut at) = (std::ptr::null_mut(), 0, 0, 0u64);
+            i.tap.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut at))?;
+            let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || frames == 0;
+            let got: &[[f32; 2]] = if silent { &[] } else { std::slice::from_raw_parts(data.cast(), frames as usize) };
+            let heard = got.iter().flatten().any(|x| x.abs() > 1e-6);
+            if heard {
+                *loud = Instant::now();
+            }
+            if playing || heard {
+                if silent {
+                    i.lane.ring.extend(std::iter::repeat_n([0.0; 2], frames as usize));
+                } else {
+                    i.lane.ring.extend(got);
+                }
+                i.newest = if at == 0 { 0 } else { at + frames as u64 * 10_000_000 / 48_000 };
+            }
+            i.tap.capture.ReleaseBuffer(frames)?;
+        }
+        Ok(())
+    }
+}
+
+/// Runs until the output must be reopened. Recordings end with it, so the routes are forgotten too and
+/// the next scan opens every program again.
 fn run(s: &Shared, wake: HANDLE, output: &str) -> Result<()> {
+    let r = run_once(s, wake, output);
+    s.routes.lock().unwrap().clear();
+    s.opened.lock().unwrap().clear();
+    r
+}
+
+fn run_once(s: &Shared, wake: HANDLE, output: &str) -> Result<()> {
+    if s.exclusive.load(Ordering::Relaxed) {
+        match run_exclusive(s, wake, output) {
+            // another program holds the headset, or it cannot do this: share it instead
+            Err(e) if [AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_UNSUPPORTED_FORMAT].contains(&e.code()) => {
+                s.exclusive.store(false, Ordering::Relaxed);
+            }
+            r => return r,
+        }
+    }
+    run_shared(s, wake, output)
+}
+
+fn run_exclusive(s: &Shared, wake: HANDLE, output: &str) -> Result<()> {
+    const RATE_OUT: u32 = 48_000;
+    const PCM: windows::core::GUID = windows::core::GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+    unsafe {
+        let device = crate::route::enumerator()?.GetDevice(&HSTRING::from(output))?;
+        let format = WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: 0xfffe,
+                nChannels: 2,
+                nSamplesPerSec: RATE_OUT,
+                nAvgBytesPerSec: RATE_OUT * 6,
+                nBlockAlign: 6,
+                wBitsPerSample: 24,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 24 },
+            dwChannelMask: 3,
+            SubFormat: PCM,
+        };
+        let step = (s.period.load(Ordering::Relaxed) as usize).min(PERIODS.len() - 1);
+        let period = PERIODS[step] as i64 * 10_000;
+        let out: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        if let Err(e) = out.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, period, (&raw const format).cast(), None) {
+            // a headset that wants longer buffers: try the next length at once
+            if [AUDCLNT_E_INVALID_DEVICE_PERIOD, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED].contains(&e.code()) && step + 1 < PERIODS.len() {
+                s.period.store(step as u32 + 1, Ordering::Relaxed);
+                return run_exclusive(s, wake, output);
+            }
+            return Err(e);
+        }
+        let ready = Event::new()?;
+        out.SetEventHandle(ready.0)?;
+        let render: IAudioRenderClient = out.GetService()?;
+        let n = out.GetBufferSize()?;
+        let ms = n as f64 / 48.0;
+        let mut m = Mixer::new(s, margin_for(n as usize));
+        let mut half = Half::new();
+        let mut mix = vec![[0f32; 2]; n as usize * 2];
+        let (mut last, mut missed, mut since) = (Instant::now(), 0, Instant::now());
+        loop {
+            // the output comes first in the list, so it wins when both are ready
+            let w = WaitForMultipleObjects(&[ready.0, wake], false, 1000);
+            if w == WAIT_FAILED {
+                return Err(windows::core::Error::from_thread());
+            }
+            if s.quit.load(Ordering::Acquire) {
+                let _ = out.Stop();
+                return Ok(());
+            }
+            m.collect();
+            if !m.playing {
+                if m.waiting() {
+                    render.GetBuffer(n)?;
+                    render.ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+                    out.Start()?;
+                    m.playing = true;
+                    last = Instant::now();
+                }
+                continue;
+            }
+            if w != WAIT_OBJECT_0 {
+                if w == WAIT_TIMEOUT {
+                    return Err(AUDCLNT_E_DEVICE_INVALIDATED.into()); // the headset stopped asking for sound
+                }
+                continue;
+            }
+            // two whole periods without a turn means the headset ran out
+            if last.elapsed().as_secs_f64() * 1e3 > 1.9 * ms {
+                if since.elapsed() > Duration::from_secs(60) {
+                    (missed, since) = (0, Instant::now());
+                }
+                missed += 1;
+                if missed > 3 && step + 1 < PERIODS.len() {
+                    s.period.store(step as u32 + 1, Ordering::Relaxed);
+                    let _ = out.Stop();
+                    return Ok(());
+                }
+            }
+            last = Instant::now();
+            m.render(&mut mix, 2.0 * ms + Half::LEN as f64 / 2.0 / 96.0);
+            let dst = std::slice::from_raw_parts_mut(render.GetBuffer(n)?, n as usize * 6);
+            let mut bytes = dst.as_chunks_mut::<3>().0.iter_mut();
+            half.run(&mix, |f| {
+                for x in f {
+                    let v = (x * 8_388_607.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+                    if let Some(b) = bytes.next() {
+                        b.copy_from_slice(&v.to_le_bytes()[..3]);
+                    }
+                }
+            });
+            render.ReleaseBuffer(n, 0)?;
+            if m.idle() {
+                out.Stop()?;
+                out.Reset()?;
+                m.rest();
+            }
+        }
+    }
+}
+
+fn run_shared(s: &Shared, wake: HANDLE, output: &str) -> Result<()> {
     unsafe {
         let out: IAudioClient = crate::route::enumerator()?.GetDevice(&HSTRING::from(output))?.Activate(CLSCTX_ALL, None)?;
         let rate = RATE as u32;
@@ -323,15 +650,8 @@ fn run(s: &Shared, wake: HANDLE, output: &str) -> Result<()> {
         out.SetEventHandle(wake)?;
         let render: IAudioRenderClient = out.GetService()?;
         let size = out.GetBufferSize()?;
-
-        let sinc = Sinc::new();
-        let mut limiter = Limiter::default();
-        let mut strips: [Strip; CHANNELS] = Default::default();
-        let (mut buf, mut mix) = (vec![[0f32; 2]; size as usize], vec![[0f32; 2]; size as usize]);
-        let mut inputs: Vec<Input> = vec![];
-        let mut playing = false;
-        let mut loud = Instant::now();
-        s.dirty.store(true, Ordering::Release);
+        let mut m = Mixer::new(s, 288);
+        let mut mix = vec![[0f32; 2]; size as usize];
         loop {
             if WaitForSingleObject(wake, 1000) == WAIT_FAILED {
                 return Err(windows::core::Error::from_thread());
@@ -340,99 +660,48 @@ fn run(s: &Shared, wake: HANDLE, output: &str) -> Result<()> {
                 let _ = out.Stop();
                 return Ok(());
             }
-            if s.dirty.swap(false, Ordering::Acquire) {
-                for (i, p) in strips.iter_mut().zip(s.params.lock().unwrap().iter()) {
-                    i.chain.set(p.bands.iter().copied());
-                    i.leveler.amount = p.level;
-                    i.want = p.gain;
+            m.collect();
+            if !m.playing {
+                if m.waiting() {
+                    // start on silence so the first real block is not late
+                    let free = (size - out.GetCurrentPadding()?).min(QUEUE);
+                    render.GetBuffer(free)?;
+                    render.ReleaseBuffer(free, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+                    out.Start()?;
+                    m.playing = true;
                 }
-                let routes = s.routes.lock().unwrap().clone();
-                inputs.extend(s.opened.lock().unwrap().drain(..).map(|tap| Input { tap, channel: 0, lane: Lane::new(MARGIN) }));
-                inputs.retain_mut(|i| match routes.iter().find(|r| r.0 == i.tap.pid) {
-                    Some(r) => {
-                        i.channel = r.1;
-                        true
-                    }
-                    None => false,
-                });
-            }
-            inputs.retain_mut(|i| {
-                let mut read = || -> Result<()> {
-                    while i.tap.capture.GetNextPacketSize()? > 0 {
-                        let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
-                        i.tap.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-                        let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || frames == 0;
-                        let got: &[[f32; 2]] = if silent { &[] } else { std::slice::from_raw_parts(data.cast(), frames as usize) };
-                        let heard = got.iter().flatten().any(|x| x.abs() > 1e-6);
-                        if heard {
-                            loud = Instant::now();
-                        }
-                        if playing || heard {
-                            if silent {
-                                i.lane.ring.extend(std::iter::repeat_n([0.0; 2], frames as usize));
-                            } else {
-                                i.lane.ring.extend(got);
-                            }
-                        }
-                        i.tap.capture.ReleaseBuffer(frames)?;
-                    }
-                    Ok(())
-                };
-                // one program failing must not silence the others; the next scan opens it again
-                let ok = read().is_ok();
-                if !ok {
-                    s.routes.lock().unwrap().retain(|r| r.0 != i.tap.pid);
-                }
-                ok
-            });
-            if !playing {
-                if inputs.iter().all(|i| i.lane.ring.is_empty()) {
-                    continue;
-                }
-                // start on silence so the first real block is not late
-                let free = (size - out.GetCurrentPadding()?).min(QUEUE);
-                render.GetBuffer(free)?;
-                render.ReleaseBuffer(free, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
-                out.Start()?;
-                playing = true;
                 continue;
             }
             // top up to QUEUE, not to the whole buffer: this is what sets the latency
-            let n = QUEUE.min(size).saturating_sub(out.GetCurrentPadding()?) as usize & !1;
+            let queued = out.GetCurrentPadding()?;
+            let n = QUEUE.min(size).saturating_sub(queued) as usize & !1;
             if n < 240 {
                 continue;
             }
-            mix[..n].fill([0.0; 2]);
-            for (c, strip) in strips.iter_mut().enumerate() {
-                let buf = &mut buf[..n];
-                buf.fill([0.0; 2]);
-                for i in inputs.iter_mut().filter(|i| i.channel == c) {
-                    i.lane.mix_into(buf, &sinc);
-                }
-                strip.chain.run(buf);
-                strip.leveler.run(buf);
-                let mut peak = 0f32;
-                for (m, x) in mix.iter_mut().zip(buf.iter()) {
-                    strip.gain += (strip.want - strip.gain) * 0.002; // 5 ms glide, no zipper noise
-                    for k in 0..2 {
-                        let y = x[k] * strip.gain;
-                        peak = peak.max(y.abs());
-                        m[k] += y;
-                    }
-                }
-                s.peaks[c].fetch_max(peak.to_bits(), Ordering::Relaxed); // positive floats order like their bits
-            }
-            limiter.run(&mut mix[..n]);
+            // Windows' mixer adds a period of its own and one in the driver
+            m.render(&mut mix[..n], queued as f64 / 96.0 + 20.0);
             let dst = render.GetBuffer(n as u32)?;
             std::ptr::copy_nonoverlapping(mix.as_ptr(), dst.cast(), n);
             render.ReleaseBuffer(n as u32, 0)?;
-            if loud.elapsed() > IDLE {
-                // nothing audible: stop the output so the headset can power off
+            if m.idle() {
                 out.Stop()?;
                 out.Reset()?;
-                inputs.iter_mut().for_each(|i| i.lane = Lane::new(i.lane.margin));
-                playing = false;
+                m.rest();
             }
+        }
+    }
+}
+
+struct Event(HANDLE);
+impl Event {
+    fn new() -> Result<Self> {
+        unsafe { Ok(Self(CreateEventW(None, false, false, None)?)) }
+    }
+}
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
         }
     }
 }
@@ -440,6 +709,7 @@ fn run(s: &Shared, wake: HANDLE, output: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const MARGIN: usize = 288;
 
     /// Feeds a sine in uneven packets from a clock 200 ppm fast; returns the settled output.
     fn play(freq: f64) -> (Vec<f32>, usize, usize) {
@@ -534,6 +804,33 @@ mod tests {
             let mut b = vec![[0f32; 2]; 240 + (seed >> 8) as usize % 1000 / 2 * 2];
             lane.mix_into(&mut b, &sinc);
             assert!(lane.ring.len() < 20_000 && b.iter().all(|f| f[0].abs() < 0.2));
+        }
+    }
+
+    /// The exclusive path: 3 ms reads between 10 ms packets, then half the rate, must stay gapless and flat.
+    #[test]
+    fn exclusive_path_is_gapless_and_flat() {
+        for freq in [100.0, 1000.0, 15_000.0, 20_000.0] {
+            let (sinc, mut lane, mut half, mut out) = (Sinc::new(), Lane::new(margin_for(144)), Half::new(), vec![]);
+            let mut t = 0u64;
+            for tick in 0..30_000u64 {
+                // one millisecond per tick; every third packet is up to 1 ms late
+                if tick % 10 == u64::from(tick / 10 % 3 == 0) {
+                    for _ in 0..PACKET {
+                        lane.ring.push_back([(t as f64 * std::f64::consts::TAU * freq / 48_000.0).sin() as f32; 2]);
+                        t += 1;
+                    }
+                }
+                if tick % 3 == 0 {
+                    let mut b = vec![[0f32; 2]; 288];
+                    lane.mix_into(&mut b, &sinc);
+                    assert!(tick < 100 || lane.playing, "gap at {tick} ms");
+                    half.run(&b, |f| out.push(f[0] as f64));
+                }
+            }
+            let tail = &out[out.len() - 48_000..];
+            let db = 20.0 * ((tail.iter().map(|x| x * x).sum::<f64>() / tail.len() as f64).sqrt() * 2f64.sqrt()).log10();
+            assert!(db.abs() < 0.05 && lane.margin == margin_for(144), "{freq} Hz: {db} dB, margin {}", lane.margin);
         }
     }
 }

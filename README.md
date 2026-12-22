@@ -48,7 +48,7 @@ When the app closes, or crashes, your sound goes straight to the headset again.
 
 ## How it works
 
-The app makes the unused output the Windows default and mutes it. It then records each program separately with Windows' process loopback, the feature OBS uses, applies the channel's EQ at 96 kHz, mixes, limits the peaks and plays the result to the headset. Programs use the headset's microphone directly. Compared with playing straight to the headset this adds about 45 to 60 ms of delay, against about 35 ms for Sonar on the same PC, whose processing sits inside its driver.
+The app makes the unused output the Windows default and mutes it. It then records each program separately with Windows' process loopback, the feature OBS uses, applies the channel's EQ at 96 kHz, mixes, limits the peaks and plays the result to the headset. Programs use the headset's microphone directly. For the shortest delay it uses the headset in Windows' exclusive mode with 3 ms buffers, skipping Windows' mixer. Sound reaches the headset about 23 ms after Windows hands it over; Settings shows the measured value. If another program holds the headset, the app shares it instead.
 
 A second, tiny copy of the app waits in the background and only puts the Windows sound settings back if the first one crashes. If the headset is off, the base station keeps playing to its line out.
 

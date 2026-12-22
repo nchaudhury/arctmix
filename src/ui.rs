@@ -48,6 +48,7 @@ pub enum Act {
     More(usize),
     Spare,
     FlatWhenOff,
+    Exclusive,
     Mute(usize),
     ChatMix,
     Lock,
@@ -753,7 +754,13 @@ impl Ui {
     }
 
     fn settings(&mut self, g: &Gfx) {
+        let delay = match self.app.delay() {
+            Some((ms, true)) => format!("Uses the headset for this app alone. Measured delay {ms:.0} ms"),
+            Some((ms, false)) => format!("The headset is shared right now. Measured delay {ms:.0} ms"),
+            None => "Uses the headset for this app alone. The delay is measured while sound plays".into(),
+        };
         let rows = [
+            (Act::Exclusive, "Shortest delay", delay.as_str(), self.app.cfg.exclusive),
             (Act::Autostart, "Start with Windows", "Opens in the tray when you sign in", self.app.autostart),
             (
                 Act::Lock,
@@ -774,7 +781,7 @@ impl Ui {
                 self.app.cfg.replace_gg,
             ),
         ];
-        g.fill(rect(24.0, 80.0, 952.0, 400.0), 14.0, CARD);
+        g.fill(rect(24.0, 80.0, 952.0, 480.0), 14.0, CARD);
         for (i, (act, title, help, on)) in rows.into_iter().enumerate() {
             let y = 80.0 + i as f32 * 80.0;
             g.left(title, &g.title, rect(44.0, y + 16.0, 700.0, 24.0), TEXT);
@@ -782,18 +789,18 @@ impl Ui {
             self.switch(g, 916.0, y + 28.0, act, on);
             g.line(at(44.0, y + 80.0), at(956.0, y + 80.0), LINE);
         }
-        g.left("Programs play into", &g.title, rect(44.0, 416.0, 500.0, 24.0), TEXT);
+        g.left("Programs play into", &g.title, rect(44.0, 496.0, 500.0, 24.0), TEXT);
         g.left(
             "Pick an output you do not use. It is muted while this app runs, and the mix goes to the headset",
             &g.small,
-            rect(44.0, 442.0, 620.0, 20.0),
+            rect(44.0, 522.0, 620.0, 20.0),
             MUTED,
         );
         let name = self.app.spare().map_or("None found".to_string(), |d| d.name.clone());
-        self.button(g, rect(676.0, 424.0, 280.0, 32.0), &name, Act::Spare, false);
-        g.left(&format!("Arctis {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 496.0, 400.0, 20.0), MUTED);
-        g.left("Not affiliated with SteelSeries", &g.small, rect(24.0, 516.0, 400.0, 20.0), MUTED);
-        self.notice(g, 592.0);
+        self.button(g, rect(676.0, 504.0, 280.0, 32.0), &name, Act::Spare, false);
+        g.left(&format!("Arctis {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 568.0, 100.0, 20.0), MUTED);
+        g.left("Not affiliated with SteelSeries", &g.small, rect(120.0, 568.0, 400.0, 20.0), MUTED);
+        self.notice(g, 600.0);
     }
 
     // ---- values ----
@@ -887,6 +894,10 @@ impl Ui {
             Act::FlatWhenOff => {
                 self.app.cfg.flat_when_off ^= true;
                 self.app.apply();
+                return After::Nothing;
+            }
+            Act::Exclusive => {
+                self.app.toggle_exclusive();
                 return After::Nothing;
             }
             Act::App(i) => return After::AppMenu(i),

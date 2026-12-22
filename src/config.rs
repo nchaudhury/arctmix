@@ -72,6 +72,8 @@ pub struct Config {
     pub spare: String,
     /// Skip the EQ while the headset is off and the base station plays to its line out.
     pub flat_when_off: bool,
+    /// Take the headset for this app alone, for the shortest delay.
+    pub exclusive: bool,
     /// -1 all game .. 1 all chat.
     pub chatmix: f32,
     pub lock_volume: bool,
@@ -89,6 +91,7 @@ impl Default for Config {
             routes: vec![],
             spare: String::new(),
             flat_when_off: false,
+            exclusive: true,
             chatmix: 0.0,
             lock_volume: false,
             replace_gg: false,
@@ -114,8 +117,8 @@ impl Config {
 
     fn text(&self) -> String {
         let mut o = format!(
-            "chatmix = {}\nlock_volume = {}\nreplace_gg = {}\nmaster = {}\nspare = {}\nflat_when_off = {}\n",
-            self.chatmix, self.lock_volume, self.replace_gg, self.master, self.spare, self.flat_when_off
+            "chatmix = {}\nlock_volume = {}\nreplace_gg = {}\nmaster = {}\nspare = {}\nflat_when_off = {}\nexclusive = {}\n",
+            self.chatmix, self.lock_volume, self.replace_gg, self.master, self.spare, self.flat_when_off, self.exclusive
         );
         for (app, ch) in &self.routes {
             o += &format!("route.{app} = {}\n", NAMES[*ch].to_lowercase());
@@ -148,6 +151,7 @@ impl Config {
                 }
                 "lock_volume" => c.lock_volume = v == "true",
                 "replace_gg" => c.replace_gg = v == "true",
+                "exclusive" => c.exclusive = v == "true",
                 "flat_when_off" => c.flat_when_off = v == "true",
                 "spare" => c.spare = v.into(),
                 "master" => {
@@ -268,7 +272,7 @@ mod tests {
         let mut c = Config { chatmix: -0.25, lock_volume: true, replace_gg: true, ..Default::default() };
         c.eq[3].bands[4] = Band { on: false, kind: Kind::Notch, freq: 1234.5, gain: 0.0, q: 7.0 };
         c.eq[1].boost = 3.5;
-        (c.volume[2], c.mute[3], c.master, c.flat_when_off) = (0.4, true, 0.9, true);
+        (c.volume[2], c.mute[3], c.master, c.flat_when_off, c.exclusive) = (0.4, true, 0.9, true, false);
         c.spare = "{0.0.0.00000000}.{abc}".into();
         c.set_route("My Game = 2.exe", 3);
         assert_eq!(Config::parse(&c.text()), c);
