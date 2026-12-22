@@ -169,7 +169,7 @@ impl App {
         let volume = route::volume(&spare)?;
         let borrowed = Borrowed::begin(&spare, &headset)?;
         let running = Running { engine: Some(engine), _watch: Watch::new(&spare, self.notify.0, self.notify.1).ok(), spare: volume, borrowed };
-        unsafe { running.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null())? };
+        unsafe { running.spare.SetMasterVolumeLevelScalar(self.cfg.master, &route::OURS)? };
         let guarded = self.guard.as_mut().is_some_and(|g| matches!(g.try_wait(), Ok(None)));
         if !guarded && let Ok(exe) = std::env::current_exe() {
             self.guard = std::process::Command::new(exe).args(["--guard", &std::process::id().to_string()]).spawn().ok();
@@ -205,14 +205,14 @@ impl App {
                 let moved = (v - self.cfg.master).abs() > 0.004;
                 if moved {
                     if self.cfg.lock_volume {
-                        let _ = run.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null());
+                        let _ = run.spare.SetMasterVolumeLevelScalar(self.cfg.master, &route::OURS);
                     } else {
                         self.cfg.set_master(v);
                     }
                 }
                 // the spare output stays muted; a volume key that unmutes it is meant for us
                 if !muted.as_bool() {
-                    let _ = run.spare.SetMute(true, std::ptr::null());
+                    let _ = run.spare.SetMute(true, &route::OURS);
                     self.master_muted = !moved && !self.master_muted;
                 }
                 if moved || !muted.as_bool() {
@@ -352,7 +352,7 @@ impl App {
         self.cfg.set_master(v);
         if let Some(r) = &self.running {
             unsafe {
-                let _ = r.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null());
+                let _ = r.spare.SetMasterVolumeLevelScalar(self.cfg.master, &route::OURS);
             }
         }
         self.apply();

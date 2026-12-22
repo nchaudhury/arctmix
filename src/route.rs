@@ -163,6 +163,9 @@ pub fn volume(device: &str) -> Result<IAudioEndpointVolume> {
     unsafe { enumerator()?.GetDevice(&HSTRING::from(device))?.Activate(CLSCTX_ALL, None) }
 }
 
+/// Marks the volume changes this app makes, so they do not come back to it as news.
+pub const OURS: GUID = GUID::from_u128(0x6e1d3f0a_5b2c_4c77_9f41_8a0d2c9e7b15);
+
 /// Posts `msg` to a window as soon as a volume key is pressed or a program opens a sound session.
 #[implement(IAudioEndpointVolumeCallback, IAudioSessionNotification)]
 struct Notify(usize, u32);
@@ -172,7 +175,11 @@ impl Notify_Impl {
     }
 }
 impl IAudioEndpointVolumeCallback_Impl for Notify_Impl {
-    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
+    fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
+        // a fader drag would otherwise rescan every program once per mouse move
+        if unsafe { data.as_ref() }.is_some_and(|d| d.guidEventContext == OURS) {
+            return Ok(());
+        }
         self.post()
     }
 }
@@ -413,6 +420,21 @@ mod tests {
             [d("Speakers", 1), d("Headphones (Arctis Nova Pro Wireless)", 3), d("SteelSeries Sonar - Gaming", 1), d("Monitor", 9), d("Digital Output", 8)];
         assert_eq!(spare_outputs(&all).iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Digital Output", "Monitor", "Speakers"]);
         assert!(spare_outputs(&all[1..3]).is_empty());
+    }
+
+    #[test]
+    fn our_own_volume_changes_do_not_ask_for_a_rescan() {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+        const MSG_ID: u32 = 0x8003;
+        // no window: the message goes to this thread's own queue
+        let notify: IAudioEndpointVolumeCallback = Notify(0, MSG_ID).into();
+        let posted = |context| unsafe {
+            let mut data = AUDIO_VOLUME_NOTIFICATION_DATA { guidEventContext: context, ..Default::default() };
+            notify.OnNotify(&mut data).unwrap();
+            PeekMessageW(&mut MSG::default(), None, MSG_ID, MSG_ID, PM_REMOVE).as_bool()
+        };
+        assert!(posted(GUID::zeroed()), "a volume key must still reach the app");
+        assert!(!posted(OURS));
     }
 
     #[test]
