@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 env:
-  ARCTIS_NEEDS_PLUGIN: 1
+  ARCTMIX_NEEDS_PLUGIN: 1
   RUSTFLAGS: -C target-feature=+crt-static   # portable exe: no VC++ redistributable
 jobs:
   build:
@@ -27,7 +27,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: exe
-          path: target/release/arctis.exe
+          path: target/release/arctmix.exe
           if-no-files-found: error
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -41,13 +41,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: exe
-      # SignPath step goes here once the project is accepted (sign arctis.exe, then hash the signed file).
+      # SignPath step goes here once the project is accepted (sign arctmix.exe, then hash the signed file).
       - shell: bash
-        run: sha256sum arctis.exe > arctis.exe.sha256
+        run: sha256sum arctmix.exe > arctmix.exe.sha256
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: arctis.exe
+          subject-path: arctmix.exe
       - shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" arctis.exe arctis.exe.sha256 --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" arctmix.exe arctmix.exe.sha256 --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

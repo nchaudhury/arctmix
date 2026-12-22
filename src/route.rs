@@ -11,7 +11,16 @@ use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement, interface};
 
-pub const HEADSET: &str = "Arctis Nova Pro";
+// the other vendor's software and virtual devices: detecting them takes their real names
+const RIVALS: [&str; 6] =
+    ["steelseriesggez.exe", "steelseriesggclient.exe", "steelseriesgg.exe", "steelseriessonar.exe", "steelseriesengine.exe", "steelseriesprism.exe"];
+pub const RIVAL_DEVICE: &str = "SteelSeries Sonar";
+
+/// Whether a device instance path, such as `{1}.USB\VID_1038&PID_12E5&MI_00\...`, is the supported headset's.
+fn is_headset(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    crate::hid::IDS.iter().any(|id| path.contains(id))
+}
 
 pub fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
@@ -23,11 +32,14 @@ pub struct Device {
     pub name: String,
     /// Windows' form factor: 1 speakers, 3 headphones, 8 S/PDIF, 9 HDMI or DisplayPort.
     pub form: u32,
+    /// The supported headset, told by its USB ids: names differ between PCs and can be changed.
+    pub headset: bool,
 }
 
 /// Active devices.
 pub fn devices(flow: EDataFlow) -> Result<Vec<Device>> {
     const FORM: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e), pid: 0 };
+    const PATH: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc), pid: 2 };
     unsafe {
         let all = enumerator()?.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
         (0..all.GetCount()?)
@@ -38,6 +50,7 @@ pub fn devices(flow: EDataFlow) -> Result<Vec<Device>> {
                     id: take(d.GetId()?),
                     name: props.GetValue(&PKEY_Device_FriendlyName)?.to_string(),
                     form: u32::try_from(&props.GetValue(&FORM)?).unwrap_or(0),
+                    headset: props.GetValue(&PATH).is_ok_and(|p| is_headset(&p.to_string())),
                 })
             })
             .collect()
@@ -58,7 +71,7 @@ pub fn default_device(flow: EDataFlow) -> Result<String> {
 
 /// Outputs that could take the programs' sound, best first: something with nothing plugged in.
 pub fn spare_outputs(all: &[Device]) -> Vec<Device> {
-    let mut v: Vec<Device> = all.iter().filter(|d| !d.name.contains(HEADSET) && !d.name.contains("SteelSeries Sonar")).cloned().collect();
+    let mut v: Vec<Device> = all.iter().filter(|d| !d.headset && !d.name.contains(RIVAL_DEVICE)).cloned().collect();
     v.sort_by_key(|d| match d.form {
         8 => 0,
         9 => 1,
@@ -408,7 +421,7 @@ impl Borrowed {
     }
 }
 
-/// Body of `arctis --guard <pid>`: waits for the app to end, then cleans up if it could not.
+/// Body of `arctmix --guard <pid>`: waits for the app to end, then cleans up if it could not.
 pub fn guard(pid: u32) {
     unsafe {
         if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
@@ -422,19 +435,16 @@ pub fn guard(pid: u32) {
     }
 }
 
-const GG: [&str; 6] =
-    ["steelseriesggez.exe", "steelseriesggclient.exe", "steelseriesgg.exe", "steelseriessonar.exe", "steelseriesengine.exe", "steelseriesprism.exe"];
-
-/// Process ids of SteelSeries GG, supervisor first so it cannot restart the others.
-pub fn gg_processes(procs: &[(u32, u32, String)]) -> Vec<u32> {
-    let mut found: Vec<(usize, u32)> = procs.iter().filter_map(|p| Some((GG.iter().position(|g| *g == p.2)?, p.0))).collect();
+/// Process ids of the other vendor's software, supervisor first so it cannot restart the others.
+pub fn rival_processes(procs: &[(u32, u32, String)]) -> Vec<u32> {
+    let mut found: Vec<(usize, u32)> = procs.iter().filter_map(|p| Some((RIVALS.iter().position(|g| *g == p.2)?, p.0))).collect();
     found.sort();
     found.into_iter().map(|p| p.1).collect()
 }
 
-/// GG overwrites headset settings while it runs, has no clean exit for outside programs and ignores close requests.
-pub fn close_gg() {
-    for pid in gg_processes(&processes()) {
+/// That software overwrites headset settings while it runs, has no clean exit for outside programs and ignores close requests.
+pub fn close_rival() {
+    for pid in rival_processes(&processes()) {
         unsafe {
             if let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) {
                 let _ = TerminateProcess(p, 0);
@@ -460,11 +470,19 @@ mod tests {
 
     #[test]
     fn the_unused_digital_output_is_picked_before_speakers() {
-        let d = |name: &str, form| Device { id: name.into(), name: name.into(), form };
-        let all =
-            [d("Speakers", 1), d("Headphones (Arctis Nova Pro Wireless)", 3), d("SteelSeries Sonar - Gaming", 1), d("Monitor", 9), d("Digital Output", 8)];
+        let d = |name: &str, form| Device { id: name.into(), name: name.into(), form, headset: name == "Headphones" };
+        let rival = format!("{RIVAL_DEVICE} - Gaming");
+        let all = [d("Speakers", 1), d("Headphones", 3), d(&rival, 1), d("Monitor", 9), d("Digital Output", 8)];
         assert_eq!(spare_outputs(&all).iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Digital Output", "Monitor", "Speakers"]);
         assert!(spare_outputs(&all[1..3]).is_empty());
+    }
+
+    #[test]
+    fn the_headset_is_known_by_its_usb_ids() {
+        assert!(is_headset(r"{1}.USB\VID_1038&PID_12E5&MI_00\9&8F91A61&0&0000"));
+        assert!(is_headset(r"{1}.usb\vid_1038&pid_12e0&mi_00\x"));
+        assert!(!is_headset(r"{1}.USB\VID_413C&PID_B100&MI_00\7&1A0C2292&0&0000"));
+        assert!(!is_headset(""));
     }
 
     #[test]

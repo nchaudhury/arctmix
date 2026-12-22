@@ -1,6 +1,6 @@
 [package]
-name = "arctis-apo"
-description = "Audio plug-in for the Arctis app: EQ and volume per program inside Windows' audio engine"
+name = "arctmix-apo"
+description = "Audio plug-in for the Arct*Mix app: EQ and volume per program inside Windows' audio engine"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"

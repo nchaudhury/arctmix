@@ -261,7 +261,7 @@ mod tests {
     }
 }
 
-/// Needs the plug-in installed on the output whose id is in ARCTIS_TEST_OUTPUT, no other sound, and this app closed:
+/// Needs the plug-in installed on the output whose id is in ARCTMIX_TEST_OUTPUT, no other sound, and this app closed:
 /// `cargo test --release live_sound -- --ignored --nocapture`
 #[cfg(test)]
 mod live {
@@ -277,7 +277,7 @@ mod live {
     fn client(flags: u32) -> (IAudioClient, usize, f64) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let id = std::env::var("ARCTIS_TEST_OUTPUT").unwrap();
+            let id = std::env::var("ARCTMIX_TEST_OUTPUT").unwrap();
             let c: IAudioClient = crate::route::enumerator().unwrap().GetDevice(&HSTRING::from(id)).unwrap().Activate(CLSCTX_ALL, None).unwrap();
             let f = c.GetMixFormat().unwrap();
             let (ch, rate) = ((*f).nChannels as usize, (*f).nSamplesPerSec as f64);
@@ -290,12 +290,12 @@ mod live {
     #[test]
     #[ignore]
     fn live_player() {
-        let Ok(which) = std::env::var("ARCTIS_TEST_TONES") else { return };
+        let Ok(which) = std::env::var("ARCTMIX_TEST_TONES") else { return };
         let tones = if which == "1" { FIRST } else { SECOND };
         unsafe {
             let (c, ch, rate) = client(0);
             let volume: ISimpleAudioVolume = c.GetService().unwrap();
-            volume.SetMasterVolume(std::env::var("ARCTIS_TEST_VOLUME").unwrap().parse().unwrap(), std::ptr::null()).unwrap();
+            volume.SetMasterVolume(std::env::var("ARCTMIX_TEST_VOLUME").unwrap().parse().unwrap(), std::ptr::null()).unwrap();
             let r: IAudioRenderClient = c.GetService().unwrap();
             let size = c.GetBufferSize().unwrap();
             let (start, mut n) = (Instant::now(), 0u64);
@@ -351,7 +351,7 @@ mod live {
     fn live_app() {
         let play = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["live_player", "--ignored"])
-            .envs([("ARCTIS_TEST_TONES", "1"), ("ARCTIS_TEST_VOLUME", "1")])
+            .envs([("ARCTMIX_TEST_TONES", "1"), ("ARCTMIX_TEST_VOLUME", "1")])
             .stdout(std::process::Stdio::null())
             .spawn();
         std::thread::sleep(Duration::from_millis(1800));
@@ -370,7 +370,7 @@ mod live {
     #[test]
     #[ignore]
     fn live_sound() {
-        let device = std::env::var("ARCTIS_TEST_OUTPUT").unwrap();
+        let device = std::env::var("ARCTMIX_TEST_OUTPUT").unwrap();
         let (_c, _, rate) = client(0);
         let mut cfg = Config::default(); // the tuned EQ on Game, none on Chat
         cfg.volume[1] = 0.5;
@@ -381,7 +381,7 @@ mod live {
         let play = |which: &str, volume: &str| {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["live_player", "--ignored"])
-                .envs([("ARCTIS_TEST_TONES", which), ("ARCTIS_TEST_VOLUME", volume)])
+                .envs([("ARCTMIX_TEST_TONES", which), ("ARCTMIX_TEST_VOLUME", volume)])
                 .stdout(std::process::Stdio::null())
                 .spawn()
                 .unwrap()

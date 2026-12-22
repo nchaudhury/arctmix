@@ -1,4 +1,4 @@
-//! EQ filters: RBJ biquads designed with Q, as Sonar draws and applies them.
+//! EQ filters: RBJ biquads designed with Q.
 use std::f64::consts::PI;
 
 pub const RATE: f64 = 96_000.0;
@@ -329,7 +329,7 @@ mod tests {
 
     /// Peak of the user's EQ at a 96 kHz design rate; an independent Python model gives 4.38 dB at 7162 Hz.
     #[test]
-    fn user_curve_peaks_where_sonar_does() {
+    fn user_curve_peaks_where_the_model_does() {
         let c: Vec<_> = user_eq().iter().map(Band::coef).collect();
         let (f, db) = (2000..20000).map(|i| i as f64).map(|f| (f, total_db(&c, f))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
         assert!((db - 4.38).abs() < 0.01 && (f - 7162.0).abs() < 30.0, "{db} at {f}");
