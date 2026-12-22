@@ -136,13 +136,8 @@ impl App {
         }
         if self.gg {
             self.running = None; // never play alongside GG
-        } else if self.running.is_none()
-            && let (Some(headset), Some(spare)) = (self.headset_id.clone(), self.spare().map(|d| d.id.clone()))
-        {
-            self.running = self.start(headset, spare).ok();
-            self.sessions.clear();
-            self.routes.clear();
         }
+        self.resume();
         if let Some(m) = &self.mic {
             unsafe {
                 if let (Ok(v), Ok(q)) = (m.GetMasterVolumeLevelScalar(), m.GetMute()) {
@@ -162,6 +157,27 @@ impl App {
             self.saved = self.cfg.clone();
         }
         changed || before != (self.gg, self.running(), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found())
+    }
+
+    /// Starts the sound if it is off and everything it needs is there.
+    fn resume(&mut self) {
+        if !self.gg
+            && self.running.is_none()
+            && let (Some(headset), Some(spare)) = (self.headset_id.clone(), self.spare().map(|d| d.id.clone()))
+        {
+            self.running = self.start(headset, spare).ok();
+            self.sessions.clear();
+            self.routes.clear();
+        }
+    }
+
+    /// Starts again at once after a setting changed: waiting for the next tick leaves up to half a second unmixed.
+    fn restart(&mut self) {
+        if self.running() {
+            self.running = None; // the old engine stops and gives the devices back before the new one borrows them
+            self.resume();
+            self.sync();
+        }
     }
 
     fn start(&mut self, headset: String, spare: String) -> Result<Running> {
@@ -276,12 +292,16 @@ impl App {
     }
     pub fn toggle_exclusive(&mut self) {
         self.cfg.exclusive ^= true;
-        self.running = None; // the next tick starts in the other mode
+        self.restart();
     }
 
     pub fn use_spare(&mut self, id: String) {
+        // choosing the output already in use must not interrupt the sound
+        let same = self.running.as_ref().is_some_and(|r| r.borrowed.spare == id);
         self.cfg.spare = id;
-        self.running = None; // the next tick starts on the new device
+        if !same {
+            self.restart();
+        }
     }
 
     /// After sleep, or when devices come and go: drop everything and find it again on the next tick.
