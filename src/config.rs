@@ -44,15 +44,12 @@ impl Eq {
         ];
         Self { bands: bands.map(|(k, f, g, q)| Band::new(k, f, g, q)), tone: [bass, 0.0, 0.0], ..Self::flat() }
     }
+    /// While on, every filter in a fixed order: the audio chain keeps each one's memory by its place.
     pub fn active(&self) -> Vec<Band> {
         if !self.on {
             return vec![];
         }
-        self.bands
-            .into_iter()
-            .chain(tone_bands(self.tone))
-            .filter(|b| b.on && (b.gain != 0.0 || matches!(b.kind, Kind::LowPass | Kind::HighPass | Kind::Notch)))
-            .collect()
+        self.bands.into_iter().chain(tone_bands(self.tone)).map(|b| Band { on: b.on && (b.gain != 0.0 || !b.kind.has_gain()), ..b }).collect()
     }
 }
 
@@ -273,6 +270,7 @@ pub fn dial_to_chatmix([game, chat]: [u8; 2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsp::Chain;
 
     #[test]
     fn settings_survive_a_round_trip() {
@@ -314,6 +312,26 @@ mod tests {
         assert_eq!(c.params(0, false, true).gain, 0.0);
         c.mute[2] = true;
         assert_eq!(c.params(2, false, false).gain, 0.0);
+    }
+
+    /// Dragging a point's gain through zero must not disturb the other filters.
+    #[test]
+    fn a_point_passing_zero_does_not_click() {
+        let mut eq = Eq::tuned(2.0);
+        eq.bands[1].gain = 0.1;
+        let mut zero = eq.clone();
+        zero.bands[1].gain = 0.0;
+        let tone: Vec<[f32; 2]> = (0..48_000).map(|i| [(i as f32 * std::f32::consts::TAU * 60.0 / 96_000.0).sin() * 0.5; 2]).collect();
+        let play = |first: &Eq| {
+            let (mut chain, mut x) = (Chain::default(), tone.clone());
+            chain.set(first.active().into_iter());
+            chain.run(&mut x[..24_000]);
+            chain.set(zero.active().into_iter());
+            chain.run(&mut x[24_000..]);
+            x
+        };
+        let worst = play(&eq).iter().zip(play(&zero)).skip(24_000).fold(0f32, |m, (a, b)| m.max((a[0] - b[0]).abs()));
+        assert!(worst < 0.01, "{worst}");
     }
 
     #[test]
