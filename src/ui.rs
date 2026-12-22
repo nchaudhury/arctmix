@@ -771,7 +771,9 @@ impl Ui {
     }
 
     fn headset(&mut self, g: &Gfx) {
-        let top = if self.notice(g, 592.0) || !self.app.head.present { 0.0 } else { 1.0 };
+        let noticed = self.notice(g, 592.0);
+        // the settings go over USB, so they work without a second output or the headset's sound device
+        let live = self.app.head.present && !self.app.gg;
         for (i, f) in FIELDS.iter().enumerate() {
             let (x, row) = (24.0 + (i / 7) as f32 * 484.0, (i % 7) as f32);
             if row == 0.0 {
@@ -780,8 +782,8 @@ impl Ui {
             }
             let y = 136.0 + row * 62.0;
             let v = self.field(i);
-            g.left(f.label, &g.body, rect(x + 20.0, y, 160.0, 36.0), if top == 0.0 { MUTED } else { SECOND });
-            if top == 0.0 {
+            g.left(f.label, &g.body, rect(x + 20.0, y, 160.0, 36.0), if live { SECOND } else { MUTED });
+            if !live {
                 g.right("\u{2013}", &g.mono, rect(x + 180.0, y, 268.0, 36.0), MUTED);
                 continue;
             }
@@ -792,7 +794,7 @@ impl Ui {
                 self.segments(g, rect(x + 180.0, y, 268.0, 36.0), f.options, v as usize, |n| Act::Field(i, n as u8));
             }
         }
-        if top == 1.0 {
+        if live && !noticed {
             g.left("Changes apply at once and are saved on the headset", &g.small, rect(24.0, 592.0, 600.0, 32.0), MUTED);
         }
     }
@@ -1333,6 +1335,18 @@ mod tests {
         ui.picked[0].as_mut().unwrap().1 -= HOLD;
         assert!(ui.expired() && !ui.expired(), "one repaint when an ignored pick runs out");
         assert_eq!(ui.field(0), 1);
+    }
+
+    #[test]
+    fn headset_settings_stay_usable_without_a_second_output() {
+        let mut ui = demo();
+        ui.page = Page::Headset;
+        ui.app.spares.clear();
+        draw(&mut ui);
+        assert!(ui.hots.iter().any(|h| h.act == Act::Field(0, 0)));
+        ui.app.gg = true;
+        draw(&mut ui);
+        assert!(!ui.hots.iter().any(|h| matches!(h.act, Act::Field(..) | Act::FieldSlide(_))), "GG owns the headset");
     }
 
     #[test]
