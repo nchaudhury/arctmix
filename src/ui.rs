@@ -12,6 +12,8 @@ use windows::Win32::{
 use windows::core::{BOOL, HSTRING, Interface, Result, w};
 use windows_numerics::Vector2;
 
+use std::time::{Duration, Instant};
+
 pub const SIZE: (f32, f32) = (1000.0, 664.0);
 
 // neutral graphite, one amber accent, and pure black only for the status screen
@@ -110,6 +112,8 @@ struct Field {
     get: fn(&State) -> u8,
     set: fn(u8) -> Set,
 }
+/// How long a pick is shown while the device says nothing new about it.
+const HOLD: Duration = Duration::from_secs(3);
 const TIMES: &[&str] = &["Never", "1", "5", "10", "15", "30", "60"];
 /// An empty option list means a 1..=10 slider.
 const FIELDS: [Field; 14] = [
@@ -152,8 +156,8 @@ pub struct Ui {
     held: Option<Hot>,
     carry: Option<Carry>,
     focus: Option<Act>,
-    /// Headset values the user just picked, shown until the device confirms them.
-    picked: [Option<(u8, std::time::Instant)>; FIELDS.len()],
+    /// Headset values the user just picked, with the time and the device's value then.
+    picked: [Option<(u8, Instant, u8)>; FIELDS.len()],
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
@@ -753,7 +757,17 @@ impl Ui {
 
     fn field(&self, i: usize) -> u8 {
         let real = (FIELDS[i].get)(&self.app.head);
-        self.picked[i].filter(|p| p.1.elapsed().as_secs() < 3).map_or(real, |p| p.0)
+        // anything new from the device wins, for example its own button
+        self.picked[i].filter(|p| p.1.elapsed() < HOLD && p.2 == real).map_or(real, |p| p.0)
+    }
+
+    /// True when a pick runs out: one the device ignored must leave the screen without waiting for the mouse.
+    pub fn expired(&mut self) -> bool {
+        let mut any = false;
+        for p in &mut self.picked {
+            any |= p.take_if(|p| p.1.elapsed() >= HOLD).is_some();
+        }
+        any
     }
 
     fn headset(&mut self, g: &Gfx) {
@@ -890,7 +904,7 @@ impl Ui {
         if self.app.gg || self.field(i) == v {
             return;
         }
-        self.picked[i] = Some((v, std::time::Instant::now()));
+        self.picked[i] = Some((v, Instant::now(), (FIELDS[i].get)(&self.app.head)));
         if let Some(h) = &self.app.headset {
             h.set((FIELDS[i].set)(v));
         }
@@ -1305,6 +1319,20 @@ mod tests {
         assert_eq!([drop_at(mid(0), false), drop_at(mid(5), false), drop_at((500.0, 620.0), false)], [1; 3], "only channels take programs");
         assert_eq!(drop_at(mid(3), false), 2);
         assert_eq!(ui.app.apps.iter().find(|a| a.name == "Discord").unwrap().channel, 2, "the row moves even while no sound runs");
+    }
+
+    #[test]
+    fn a_pick_gives_way_to_the_device() {
+        let mut ui = demo();
+        ui.pick(0, 0);
+        assert_eq!(ui.field(0), 0, "shown before the device answers");
+        ui.app.head.anc = 1;
+        assert_eq!(ui.field(0), 1, "the headset's own button wins");
+        ui.pick(0, 0);
+        assert!(!ui.expired());
+        ui.picked[0].as_mut().unwrap().1 -= HOLD;
+        assert!(ui.expired() && !ui.expired(), "one repaint when an ignored pick runs out");
+        assert_eq!(ui.field(0), 1);
     }
 
     #[test]
