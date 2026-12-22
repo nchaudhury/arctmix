@@ -59,6 +59,8 @@ pub struct App {
     pub head: hid::State,
     pub headset: Option<hid::Headset>,
     running: Option<Running>,
+    /// Puts everything back if this process dies without cleaning up. One lasts for the whole life of the app.
+    guard: Option<std::process::Child>,
     /// Window and message for device notifications.
     notify: (usize, u32),
     ticks: u32,
@@ -96,6 +98,7 @@ impl App {
             head: Default::default(),
             headset: None,
             running: None,
+            guard: None,
             notify: (0, 0),
             ticks: 0,
         }
@@ -161,15 +164,15 @@ impl App {
         changed || before != (self.gg, self.running(), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found())
     }
 
-    fn start(&self, headset: String, spare: String) -> Result<Running> {
+    fn start(&mut self, headset: String, spare: String) -> Result<Running> {
         let engine = Engine::start(headset.clone(), self.params(), self.cfg.exclusive)?;
         let volume = route::volume(&spare)?;
         let borrowed = Borrowed::begin(&spare, &headset)?;
         let running = Running { engine: Some(engine), _watch: Watch::new(&spare, self.notify.0, self.notify.1).ok(), spare: volume, borrowed };
         unsafe { running.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null())? };
-        // puts everything back if this process dies without cleaning up
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).args(["--guard", &std::process::id().to_string()]).spawn();
+        let guarded = self.guard.as_mut().is_some_and(|g| matches!(g.try_wait(), Ok(None)));
+        if !guarded && let Ok(exe) = std::env::current_exe() {
+            self.guard = std::process::Command::new(exe).args(["--guard", &std::process::id().to_string()]).spawn().ok();
         }
         if let Some(h) = &self.headset {
             h.set(hid::Set::DialEvents(true));
