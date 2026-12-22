@@ -151,6 +151,8 @@ pub struct Ui {
     hover: Option<Act>,
     held: Option<Hot>,
     carry: Option<Carry>,
+    /// How far from the knob's middle a slider was taken hold of.
+    grab: f32,
     focus: Option<Act>,
     /// Headset values the user just picked, shown until the device confirms them.
     picked: [Option<(u8, std::time::Instant)>; FIELDS.len()],
@@ -354,6 +356,7 @@ impl Ui {
             hover: None,
             held: None,
             carry: None,
+            grab: 0.0,
             focus: None,
             picked: [None; FIELDS.len()],
         }
@@ -978,8 +981,8 @@ impl Ui {
     fn drag_to(&mut self, h: Hot, x: f32, y: f32) {
         match h.drag {
             Drag::Click => {}
-            Drag::Across => self.set_value(h.act, (x - h.r.left - 8.0) / (h.r.right - h.r.left - 16.0)),
-            Drag::Up => self.set_value(h.act, 1.0 - (y - h.r.top - 12.0) / (h.r.bottom - h.r.top - 24.0)),
+            Drag::Across => self.set_value(h.act, (x - self.grab - h.r.left - 8.0) / (h.r.right - h.r.left - 16.0)),
+            Drag::Up => self.set_value(h.act, 1.0 - (y - self.grab - h.r.top - 12.0) / (h.r.bottom - h.r.top - 24.0)),
             Drag::Graph => {
                 self.set_value(Act::Freq, (x - GRAPH.left) / (GRAPH.right - GRAPH.left));
                 let gain = (0.5 - (y - GRAPH.top) / (GRAPH.bottom - GRAPH.top)) * 2.0 * SPAN;
@@ -997,7 +1000,17 @@ impl Ui {
             } // empty graph area
             self.point = i; // the point moves only once the mouse does
         } else if h.drag != Drag::Click {
-            self.drag_to(h, x, y);
+            // a press on the knob only takes hold of it: a jump there could pull every channel down with the master
+            let p = self.value(h.act).clamp(0.0, 1.0);
+            let off = match h.drag {
+                Drag::Up => y - (h.r.bottom - 12.0 - p * (h.r.bottom - h.r.top - 24.0)),
+                _ => x - (h.r.left + 8.0 + p * (h.r.right - h.r.left - 16.0)),
+            };
+            let on_knob = off.abs() <= 9.0;
+            self.grab = if on_knob { off } else { 0.0 };
+            if !on_knob {
+                self.drag_to(h, x, y);
+            }
         }
         if let Act::App(i) = h.act {
             self.carry = self.app.apps.get(i).map(|a| Carry { app: a.name.clone(), from: (x, y), at: None });
@@ -1305,6 +1318,23 @@ mod tests {
         assert_eq!([drop_at(mid(0), false), drop_at(mid(5), false), drop_at((500.0, 620.0), false)], [1; 3], "only channels take programs");
         assert_eq!(drop_at(mid(3), false), 2);
         assert_eq!(ui.app.apps.iter().find(|a| a.name == "Discord").unwrap().channel, 2, "the row moves even while no sound runs");
+    }
+
+    #[test]
+    fn taking_hold_of_a_knob_does_not_move_it() {
+        let mut ui = demo();
+        ui.app.set_master(0.8);
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Master).unwrap().r;
+        let (x, track) = (r.left + 30.0, r.bottom - r.top - 24.0);
+        let at = |v: f32| r.bottom - 12.0 - v * track;
+        ui.down(x, at(0.8) + 7.0);
+        assert_eq!((ui.app.cfg.master, ui.app.cfg.volume[1]), (0.8, 0.8), "a press low on the knob pulls nothing down");
+        ui.moved(x, at(0.9) + 7.0);
+        assert!((ui.app.cfg.master - 0.9).abs() < 0.006, "it then follows the hand: {}", ui.app.cfg.master);
+        ui.up(x, at(0.9));
+        ui.down(x, at(0.5));
+        assert!((ui.app.cfg.master - 0.5).abs() < 0.006, "the bare track still takes the fader there");
     }
 
     #[test]
