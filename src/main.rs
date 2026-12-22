@@ -8,7 +8,11 @@ mod audio;
 mod config;
 mod dsp;
 mod hid;
+#[allow(dead_code)] // half of it is for the plug-in
+mod link;
+mod plugin;
 mod route;
+mod setup;
 mod tray;
 mod ui;
 
@@ -29,6 +33,7 @@ const WM_TRAY: u32 = WM_APP;
 const WM_HEADSET: u32 = WM_APP + 1;
 const WM_OPEN: u32 = WM_APP + 2;
 const WM_SOUND: u32 = WM_APP + 3;
+const WM_PLUGIN: u32 = WM_APP + 4;
 const WM_MOUSELEAVE: u32 = 0x02a3; // lives in a module we need nothing else from
 const TICK: usize = 1;
 const METERS: usize = 2;
@@ -47,6 +52,18 @@ fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
 fn repaint(hwnd: HWND) {
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+/// Catches the volume keys while they would do nothing: hotkey 0 is down, 1 mute, 2 up.
+fn volume_keys(hwnd: HWND) {
+    thread_local!(static CAUGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    let want = with(|u| u.app.wants_keys).unwrap_or(CAUGHT.get());
+    if want != CAUGHT.replace(want) {
+        for (id, key) in [VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP].into_iter().enumerate() {
+            unsafe {
+                let _ = if want { RegisterHotKey(Some(hwnd), id as i32, HOT_KEY_MODIFIERS(0), key.0 as u32) } else { UnregisterHotKey(Some(hwnd), id as i32) };
+            }
+        }
     }
 }
 fn visible(hwnd: HWND) -> bool {
@@ -115,6 +132,22 @@ fn after(hwnd: HWND, a: After) {
             let Some(names) = with(|u| u.app.apps.iter().filter(|a| a.channel == c).skip(2).map(|a| a.name.clone()).collect::<Vec<_>>()) else { return };
             if let Some(i) = numbered(&names, None) {
                 choose_channel(names[i].clone(), c);
+            }
+        }
+        After::Plugin => {
+            let args = with(|u| {
+                let id = u.app.headset_id()?.to_string();
+                (!std::mem::replace(&mut u.app.installing, true))
+                    .then(|| if u.app.plugin == setup::Installed::Yes { "--plugin-remove".into() } else { format!("--plugin-install {id}") })
+            });
+            if let Some(Some(args)) = args {
+                let window = hwnd.0 as usize;
+                // the question for admin rights may stay open for long
+                std::thread::spawn(move || {
+                    // saying no to the question is not a failure
+                    let failed = setup::elevated(&args).is_err_and(|e| e.code() != ERROR_CANCELLED.to_hresult());
+                    unsafe { PostMessageW(Some(HWND(window as _)), WM_PLUGIN, WPARAM(failed as usize), LPARAM(0)) }
+                });
             }
         }
         After::SpareMenu => {
@@ -221,6 +254,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if with(|u| u.app.tick() | u.revealed() | u.expired()) == Some(true) && show {
                     repaint(hwnd);
                 }
+                volume_keys(hwnd);
             }
             WM_TIMER if wp.0 == METERS => {
                 if with(|u| {
@@ -255,6 +289,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_SOUND => {
                 if with(|u| u.app.sync()) == Some(true) && visible(hwnd) {
+                    repaint(hwnd);
+                }
+            }
+            WM_PLUGIN => {
+                with(|u| u.app.plugin_changed(wp.0 != 0));
+                volume_keys(hwnd);
+                repaint(hwnd);
+            }
+            WM_HOTKEY => {
+                with(|u| u.app.volume_key(wp.0 as i32 - 1));
+                if visible(hwnd) {
                     repaint(hwnd);
                 }
             }
@@ -313,6 +358,11 @@ fn refresh_tray(hwnd: HWND, add: bool) {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--plugin-install", output] => return setup::install(output),
+        ["--plugin-remove"] => return setup::remove(),
+        _ => {}
+    }
     if let [flag, pid] = args.as_slice()
         && flag == "--guard"
     {
