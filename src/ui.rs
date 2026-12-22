@@ -181,6 +181,19 @@ fn at(x: f32, y: f32) -> Vector2 {
     Vector2 { x, y }
 }
 
+/// What Settings says about the measured delay (ms, and whether the app has the headset to itself).
+fn delay_text(measured: Option<(f32, bool)>, plugin_offered: bool) -> String {
+    match measured {
+        _ if plugin_offered => {
+            let now = measured.map_or(String::new(), |(ms, alone)| format!("{} {ms:.0} ms. ", if alone { "Measured delay" } else { "Headset shared, delay" }));
+            now + "The audio plug-in adds none. Windows asks for admin rights, and sound stops briefly"
+        }
+        Some((ms, true)) => format!("Uses the headset for this app alone. Measured delay {ms:.0} ms"),
+        Some((ms, false)) => format!("The headset is shared right now. Measured delay {ms:.0} ms"),
+        None => "Uses the headset for this app alone. The delay is measured while sound plays".into(),
+    }
+}
+
 const GRAPH: D2D_RECT_F = D2D_RECT_F { left: 64.0, top: 132.0, right: 976.0, bottom: 440.0 };
 const SPAN: f32 = 14.0; // dB above and below the middle, a little more than the 12 dB range
 fn graph_x(f: f32) -> f32 {
@@ -850,13 +863,7 @@ impl Ui {
             _ if direct => "The audio plug-in does the EQ inside Windows. Programs play straight to the headset".into(),
             _ if self.app.install_failed => "The plug-in could not be changed. The sound works as before".into(),
             _ if self.app.plugin == Installed::Yes => "Windows did not start the audio plug-in, so this app mixes the sound itself".into(),
-            measured if plugin.is_some() => {
-                let now = measured.map_or(String::new(), |(ms, _)| format!("Measured delay {ms:.0} ms. "));
-                now + "The audio plug-in adds none. Windows asks for admin rights, and sound stops briefly"
-            }
-            Some((ms, true)) => format!("Uses the headset for this app alone. Measured delay {ms:.0} ms"),
-            Some((ms, false)) => format!("The headset is shared right now. Measured delay {ms:.0} ms"),
-            None => "Uses the headset for this app alone. The delay is measured while sound plays".into(),
+            measured => delay_text(measured, plugin.is_some()),
         };
         let rows = [
             (Act::Exclusive, if direct { "No added delay" } else { "Shortest delay" }, delay.as_str(), self.app.cfg.exclusive),
@@ -1347,6 +1354,14 @@ mod tests {
                 out.extend(px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
                 std::fs::write(std::path::Path::new(&dir).join(format!("{}.ppm", name.to_lowercase())), out).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn a_shared_headset_is_mentioned_with_and_without_the_plug_in_offer() {
+        for offered in [true, false] {
+            assert!(delay_text(Some((23.0, false)), offered).contains("shared"));
+            assert!(!delay_text(Some((23.0, true)), offered).contains("shared"));
         }
     }
 
