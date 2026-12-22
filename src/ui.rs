@@ -145,6 +145,8 @@ pub struct Ui {
     pub page: Page,
     channel: usize,
     point: usize,
+    /// Where on a point's dot the mouse took hold of it, so the point does not jump to the cursor.
+    grab: (f32, f32),
     gfx: Option<Gfx>,
     occluded: bool,
     hots: Vec<Hot>,
@@ -352,6 +354,7 @@ impl Ui {
             page: Page::Mixer,
             channel: 0,
             point: 0,
+            grab: (0.0, 0.0),
             gfx: None,
             occluded: false,
             hots: vec![],
@@ -996,6 +999,7 @@ impl Ui {
             Drag::Across => self.set_value(h.act, (x - h.r.left - 8.0) / (h.r.right - h.r.left - 16.0)),
             Drag::Up => self.set_value(h.act, 1.0 - (y - h.r.top - 12.0) / (h.r.bottom - h.r.top - 24.0)),
             Drag::Graph => {
+                let (x, y) = (x - self.grab.0, y - self.grab.1);
                 self.set_value(Act::Freq, (x - GRAPH.left) / (GRAPH.right - GRAPH.left));
                 let gain = (0.5 - (y - GRAPH.top) / (GRAPH.bottom - GRAPH.top)) * 2.0 * SPAN;
                 self.set_value(Act::Gain, (gain + 12.0) / 24.0);
@@ -1011,6 +1015,8 @@ impl Ui {
                 return After::Nothing;
             } // empty graph area
             self.point = i; // the point moves only once the mouse does
+            let (px, py) = dot_at(&self.app.cfg.eq[self.channel].bands[i]);
+            self.grab = (x - px, y - py);
         } else if h.drag != Drag::Click {
             self.drag_to(h, x, y);
         }
@@ -1292,6 +1298,22 @@ mod tests {
         assert!((ui.app.cfg.master - 0.3).abs() < 1e-6);
         assert!(matches!(press(&mut ui, Act::App(1)), After::AppMenu(1)));
         assert!(matches!(press(&mut ui, Act::More(2)), After::MoreMenu(2)), "programs that do not fit stay reachable");
+    }
+
+    #[test]
+    fn a_point_grabbed_off_centre_does_not_jump() {
+        let mut ui = demo();
+        ui.page = Page::Equalizer;
+        draw(&mut ui);
+        let b = ui.app.cfg.eq[0].bands[2];
+        let (x, y) = (graph_x(b.freq) + 8.0, graph_y(b.gain) - 6.0);
+        ui.down(x, y);
+        ui.moved(x, y);
+        assert_eq!(ui.app.cfg.eq[0].bands[2], b);
+        ui.moved(x, y + graph_y(1.0) - graph_y(0.0));
+        ui.up(x, y);
+        let now = ui.app.cfg.eq[0].bands[2];
+        assert!(now.freq == b.freq && (now.gain - b.gain - 1.0).abs() < 0.06, "{now:?}");
     }
 
     #[test]
