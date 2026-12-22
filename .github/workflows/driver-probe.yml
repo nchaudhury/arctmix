@@ -1,0 +1,25 @@
+name: driver-probe
+on:
+  push:
+    branches: [driver]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      matrix:
+        os: [windows-2022, windows-2025]
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - shell: pwsh
+        run: |
+          "OS: $((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version)"
+          bcdedit /enum '{current}' | Select-String 'testsigning|nointegrity'
+          "Secure Boot: $(try { Confirm-SecureBootUEFI } catch { $_.Exception.Message })"
+          "SDKs: $((Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include').Name -join ' ')"
+          "Kernel headers: $((Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include\*\km\portcls.h' -ErrorAction SilentlyContinue).FullName -join ' ')"
+          "Tools: $((Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10' -Recurse -Include devcon.exe,inf2cat.exe,infverif.exe -ErrorAction SilentlyContinue).FullName -join ' ')"
+          Get-Service Audiosrv, AudioEndpointBuilder | Format-Table Name, Status, StartType
+          & "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationVersion
+          "Memory integrity: $((Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard Win32_DeviceGuard).SecurityServicesRunning -join ',')"
