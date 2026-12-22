@@ -127,7 +127,7 @@ impl App {
     /// Runs twice a second. Returns true when something visible changed.
     pub fn tick(&mut self) -> bool {
         self.ticks = self.ticks.wrapping_add(1);
-        let before = (self.gg, self.running(), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found());
+        let before = self.shown();
         if self.ticks % 4 == 1 {
             self.gg = !route::gg_processes(&route::processes()).is_empty();
             if self.headset_id.is_none() || self.spares.is_empty() {
@@ -156,7 +156,13 @@ impl App {
         if self.cfg != self.saved && self.cfg.save().is_ok() {
             self.saved = self.cfg.clone();
         }
-        changed || before != (self.gg, self.running(), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found())
+        changed || before != self.shown()
+    }
+
+    /// What the pages show that only a tick can notice changing.
+    fn shown(&self) -> impl PartialEq + use<> {
+        let delay = self.delay().map(|(ms, exclusive)| (ms.round() as u32, exclusive));
+        (self.gg, self.running(), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found(), delay)
     }
 
     /// Starts the sound if it is off and everything it needs is there.
