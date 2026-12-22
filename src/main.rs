@@ -106,7 +106,12 @@ fn after(hwnd: HWND, a: After) {
             }
         }
         After::SpareMenu => {
-            let Some((list, now)) = with(|u| (u.app.spares.clone(), u.app.spare().map(|d| d.id.clone()))) else { return };
+            let Some((list, now)) = with(|u| {
+                u.app.attach(); // outputs plugged in or removed since the last look
+                (u.app.spares.clone(), u.app.spare().map(|d| d.id.clone()))
+            }) else {
+                return;
+            };
             let names: Vec<String> = list.iter().map(|d| d.name.clone()).collect();
             if let Some(i) = numbered(&names, list.iter().position(|d| Some(&d.id) == now.as_ref())) {
                 with(|u| u.app.use_spare(list[i].id.clone()));

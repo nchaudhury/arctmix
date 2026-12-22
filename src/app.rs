@@ -202,7 +202,7 @@ impl App {
         Ok(running)
     }
 
-    fn attach(&mut self) {
+    pub fn attach(&mut self) {
         self.outputs = route::devices(eRender).unwrap_or_default();
         self.headset_id = self.outputs.iter().find(|d| d.name.contains(route::HEADSET)).map(|d| d.id.clone());
         self.spares = route::spare_outputs(&self.outputs);
