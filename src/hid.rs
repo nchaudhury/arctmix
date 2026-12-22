@@ -10,7 +10,8 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 use windows::core::{HSTRING, PCWSTR, Result};
 
-const IDS: [&str; 2] = ["vid_1038&pid_12e0&mi_04", "vid_1038&pid_12e5&mi_04"];
+/// USB vendor and product ids of the supported base station.
+pub const IDS: [&str; 2] = ["vid_1038&pid_12e0", "vid_1038&pid_12e5"];
 const QUERIES: [u8; 3] = [0xb0, 0x20, 0x80];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -169,7 +170,7 @@ fn find(col: &str) -> Option<String> {
         }
         buf.split(|c| *c == 0).map(String::from_utf16_lossy).find(|p| {
             let p = p.to_lowercase();
-            p.contains(col) && IDS.iter().any(|id| p.contains(id))
+            p.contains(col) && p.contains("&mi_04") && IDS.iter().any(|id| p.contains(id))
         })
     }
 }

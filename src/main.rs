@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 // a misspelt or unimported message constant in a `match` would silently catch everything
 #![deny(unreachable_patterns, non_snake_case, unused_variables)]
-// Sonar's filters use Q 0.707, not the square root of one half
+// the filters use Q 0.707, not the square root of one half
 #![allow(clippy::approx_constant)]
 mod app;
 mod audio;
@@ -39,7 +39,7 @@ const TICK: usize = 1;
 const METERS: usize = 2;
 const SETTLE: usize = 3;
 const DEVICES: usize = 4;
-const TITLE: windows::core::PCWSTR = w!("Arctis");
+const TITLE: windows::core::PCWSTR = w!("Arct*Mix");
 
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
 static HEAD: Mutex<Option<hid::State>> = Mutex::new(None);
@@ -173,7 +173,7 @@ fn after(hwnd: HWND, a: After) {
 }
 
 fn tray_menu(hwnd: HWND) {
-    let Some((anc, present, lock)) = with(|u| (u.app.head.anc as usize, u.app.head.present && !u.app.gg, u.app.cfg.lock_volume)) else { return };
+    let Some((anc, present, lock)) = with(|u| (u.app.head.anc as usize, u.app.head.present && !u.app.rival, u.app.cfg.lock_volume)) else { return };
     let mut items = vec![(1, "Open", false), (0, "", false)];
     if present {
         items.extend([(10, "Noise cancelling off", anc == 0), (11, "Transparency", anc == 1), (12, "Noise cancelling on", anc == 2), (0, "", false)]);
@@ -379,9 +379,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     unsafe {
-        let _one = CreateMutexW(None, false, w!(r"Local\arctis-nova-pro-app"))?;
+        let _one = CreateMutexW(None, false, w!(r"Local\arctmix-app"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(h) = FindWindowW(w!("arctis"), None) {
+            if let Ok(h) = FindWindowW(w!("arctmix"), None) {
                 let _ = PostMessageW(Some(h), WM_OPEN, WPARAM(0), LPARAM(0));
             }
             return Ok(());
@@ -394,7 +394,7 @@ fn main() -> Result<()> {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(proc),
             hInstance: inst,
-            lpszClassName: w!("arctis"),
+            lpszClassName: w!("arctmix"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hIcon: icon,
             ..Default::default()
@@ -409,7 +409,7 @@ fn main() -> Result<()> {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&raw mut area).cast()), Default::default())?;
         let hwnd = CreateWindowExW(
             Default::default(),
-            w!("arctis"),
+            w!("arctmix"),
             TITLE,
             style,
             (area.left + area.right - w) / 2,

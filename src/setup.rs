@@ -1,5 +1,5 @@
 //! Puts the audio plug-in into Windows and takes it out again. Needs admin rights, so it runs as its own short
-//! process: `arctis --plugin-install <output id>` and `arctis --plugin-remove`. No Windows protection is changed.
+//! process: `arctmix --plugin-install <output id>` and `arctmix --plugin-remove`. No Windows protection is changed.
 use crate::link::{View, folder, path};
 use std::path::PathBuf;
 use std::process::Command;
@@ -17,7 +17,7 @@ static DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/plugin.dll"));
 const CLSID: &str = "{6F1D2C0A-5B1E-4A7E-9C55-2F1F8A7D3E01}";
 const RENDER: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render";
 /// What the outputs had before, one key per output.
-const BACKUP: &str = r"SOFTWARE\Arctis\Before";
+const BACKUP: &str = r"SOFTWARE\ArctMix\Before";
 /// The effect that gets each program's sound, and the kinds of sound it is for.
 const EFFECT: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
 const MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
@@ -132,7 +132,7 @@ pub fn installed(id: &str) -> Installed {
         return Installed::No;
     }
     static SAME: std::sync::Mutex<Option<(std::time::SystemTime, bool)>> = std::sync::Mutex::new(None);
-    let dll = folder().join("arctis_apo.dll");
+    let dll = folder().join("arctmix_apo.dll");
     let Ok(time) = std::fs::metadata(&dll).and_then(|m| m.modified()) else { return Installed::No };
     let mut same = SAME.lock().unwrap();
     // asked every two seconds: read the file only when it has changed
@@ -215,7 +215,7 @@ pub fn install(id: &str) -> Result<()> {
     }
     let out = output(guid)?;
     let r = silent(|| {
-        let dll = folder().join("arctis_apo.dll");
+        let dll = folder().join("arctmix_apo.dll");
         patient(|| std::fs::create_dir_all(folder()))?;
         patient(|| std::fs::write(&dll, DLL))?;
         make_link()?;
@@ -223,7 +223,7 @@ pub fn install(id: &str) -> Result<()> {
         k.put("", Some(&text(&dll.to_string_lossy())))?;
         k.put("ThreadingModel", Some(&text("Both")))?;
         let k = Key::create(&effect_entry())?;
-        for (name, v) in [("FriendlyName", "Arctis"), ("Copyright", "MIT"), ("APOInterface0", "{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}")] {
+        for (name, v) in [("FriendlyName", "Arct*Mix"), ("Copyright", "MIT"), ("APOInterface0", "{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}")] {
             k.put(name, Some(&text(v)))?;
         }
         let one = ["MajorVersion", "MinInputConnections", "MaxInputConnections", "MinOutputConnections", "MaxOutputConnections", "NumAPOInterfaces"];
@@ -260,10 +260,10 @@ pub fn remove() -> Result<()> {
                 }
             }
         }
-        for path in [&class(), &effect_entry(), r"SOFTWARE\Arctis"] {
+        for path in [&class(), &effect_entry(), r"SOFTWARE\ArctMix"] {
             remove_tree(path)?;
         }
-        for file in [folder().join("arctis_apo.dll"), path()].into_iter().filter(|f| f.exists()) {
+        for file in [folder().join("arctmix_apo.dll"), path()].into_iter().filter(|f| f.exists()) {
             patient(|| std::fs::remove_file(&file))?;
         }
         let _ = std::fs::remove_dir(folder()); // stays if something else is in there

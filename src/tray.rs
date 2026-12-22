@@ -102,11 +102,11 @@ fn light_taskbar() -> bool {
 fn tip(s: &State) -> String {
     let spare = format!("spare {}%", s.spare.min(8) as u32 * 100 / 8);
     match (s.present, s.percent(), s.power) {
-        (false, ..) => "Arctis: base station not found".into(),
-        (_, None, _) => format!("Arctis: headset off, {spare}"),
+        (false, ..) => "Arct*Mix: base station not found".into(),
+        (_, None, _) => format!("Arct*Mix: headset off, {spare}"),
         // the headset reports eighths, so the number is approximate
-        (_, Some(p), Power::Charging) => format!("Arctis: about {p}%, charging, {spare}"),
-        (_, Some(p), _) => format!("Arctis: about {p}%, {spare}"),
+        (_, Some(p), Power::Charging) => format!("Arct*Mix: about {p}%, charging, {spare}"),
+        (_, Some(p), _) => format!("Arct*Mix: about {p}%, {spare}"),
     }
 }
 
@@ -161,7 +161,7 @@ mod tests {
         }
     }
 
-    /// The exe icon in assets/ is this same drawing. Set ARCTIS_ICON to a path to write it again.
+    /// The exe icon in assets/ is this same drawing. Set ARCTMIX_ICON to a path to write it again.
     #[test]
     fn exe_icon_matches_the_drawing() {
         let sizes = [16usize, 20, 24, 32, 48, 64, 96];
@@ -189,16 +189,16 @@ mod tests {
             body.extend(img);
         }
         head.extend(body);
-        if let Some(path) = std::env::var_os("ARCTIS_ICON") {
+        if let Some(path) = std::env::var_os("ARCTMIX_ICON") {
             std::fs::write(path, &head).unwrap();
         }
-        assert!(std::fs::read("assets/arctis.ico").unwrap() == head, "assets/arctis.ico is out of date");
+        assert!(std::fs::read("assets/arctmix.ico").unwrap() == head, "assets/arctmix.ico is out of date");
     }
 
     #[test]
     fn tooltip_never_shows_a_level_for_a_headset_that_is_off() {
         let s = State { present: true, power: Power::Off, spare: 8, ..Default::default() };
-        assert_eq!(tip(&s), "Arctis: headset off, spare 100%");
-        assert_eq!(tip(&State { power: Power::On, battery: 7, ..s }), "Arctis: about 87%, spare 100%");
+        assert_eq!(tip(&s), "Arct*Mix: headset off, spare 100%");
+        assert_eq!(tip(&State { power: Power::On, battery: 7, ..s }), "Arct*Mix: about 87%, spare 100%");
     }
 }

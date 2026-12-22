@@ -1,4 +1,4 @@
-//! Settings, stored as plain `key = value` lines in %APPDATA%\arctis\config.txt.
+//! Settings, stored as plain `key = value` lines in %APPDATA%\arctmix\config.txt.
 use crate::audio::{CHANNELS, Params};
 use crate::dsp::{Band, Kind, tone_bands};
 use std::path::PathBuf;
@@ -27,7 +27,7 @@ impl Eq {
         let f = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
         Self { on: true, bands: f.map(|f| Band::new(Kind::Peak, f, 0.0, 0.707)), tone: [0.0; 3], boost: 0.0, level: 0.0 }
     }
-    /// The tuning this app was built around, for the Arctis Nova Pro Wireless.
+    /// The tuning this app was built around, for the supported headset.
     pub fn tuned(bass: f32) -> Self {
         use Kind::*;
         let bands = [
@@ -54,7 +54,7 @@ impl Eq {
 }
 
 pub fn folder() -> PathBuf {
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("arctis")
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("arctmix")
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -74,8 +74,8 @@ pub struct Config {
     /// -1 all game .. 1 all chat.
     pub chatmix: f32,
     pub lock_volume: bool,
-    /// Close SteelSeries GG whenever this app starts, so the two never fight over the headset.
-    pub replace_gg: bool,
+    /// Close the other vendor's software whenever this app starts, so the two never fight over the headset.
+    pub close_rival: bool,
 }
 
 impl Default for Config {
@@ -91,7 +91,7 @@ impl Default for Config {
             exclusive: true,
             chatmix: 0.0,
             lock_volume: false,
-            replace_gg: false,
+            close_rival: false,
         }
     }
 }
@@ -114,8 +114,8 @@ impl Config {
 
     fn text(&self) -> String {
         let mut o = format!(
-            "chatmix = {}\nlock_volume = {}\nreplace_gg = {}\nmaster = {}\nspare = {}\nflat_when_off = {}\nexclusive = {}\n",
-            self.chatmix, self.lock_volume, self.replace_gg, self.master, self.spare, self.flat_when_off, self.exclusive
+            "chatmix = {}\nlock_volume = {}\nclose_rival = {}\nmaster = {}\nspare = {}\nflat_when_off = {}\nexclusive = {}\n",
+            self.chatmix, self.lock_volume, self.close_rival, self.master, self.spare, self.flat_when_off, self.exclusive
         );
         for (app, ch) in &self.routes {
             o += &format!("route.{app} = {}\n", NAMES[*ch].to_lowercase());
@@ -147,7 +147,7 @@ impl Config {
                     }
                 }
                 "lock_volume" => c.lock_volume = v == "true",
-                "replace_gg" => c.replace_gg = v == "true",
+                "close_rival" => c.close_rival = v == "true",
                 "exclusive" => c.exclusive = v == "true",
                 "flat_when_off" => c.flat_when_off = v == "true",
                 "spare" => c.spare = v.into(),
@@ -251,12 +251,12 @@ impl Config {
     }
 }
 
-/// The curve Windows and Sonar use for volume sliders: half way is about -10.5 dB.
+/// The curve Windows uses for volume sliders: half way is about -10.5 dB.
 fn fader_gain(v: f32) -> f32 {
     v.powf(1.75)
 }
 
-/// Sonar's ChatMix law: only the side the slider moves away from gets quieter.
+/// The ChatMix law: only the side the slider moves away from gets quieter.
 fn chatmix_gain(toward_other: f32) -> f32 {
     let b = toward_other.clamp(0.0, 1.0);
     (1.0 - b) / (1.0 + b)
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        let mut c = Config { chatmix: -0.25, lock_volume: true, replace_gg: true, ..Default::default() };
+        let mut c = Config { chatmix: -0.25, lock_volume: true, close_rival: true, ..Default::default() };
         c.eq[3].bands[4] = Band { on: false, kind: Kind::Notch, freq: 1234.5, gain: 0.0, q: 7.0 };
         c.eq[1].boost = 3.5;
         (c.volume[2], c.mute[3], c.flat_when_off, c.exclusive) = (0.4, true, true, false);
@@ -352,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn chatmix_follows_sonar() {
+    fn chatmix_turns_down_one_side() {
         let mut c = Config { chatmix: 0.5, ..Default::default() };
         assert!(
             (20.0 * c.params(0, false, false).gain.log10() + 9.54).abs() < 0.01
