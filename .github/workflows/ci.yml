@@ -44,7 +44,9 @@ jobs:
       # SignPath step goes here once the project is accepted (sign arctmix.exe, then hash the signed file).
       - shell: bash
         run: sha256sum arctmix.exe > arctmix.exe.sha256
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      # GitHub offers attestations on private repositories only to Enterprise plans
+      - if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: arctmix.exe
       - shell: bash
