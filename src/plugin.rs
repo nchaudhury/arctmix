@@ -506,7 +506,7 @@ mod live {
         (x[(x.len() - 1) / 2] + x[x.len() / 2]) / 2.0
     }
 
-    /// The delay from handing sound to Windows until it is in the mix of the output in ARCTIS_TEST_OUTPUT. Nothing else
+    /// The delay from handing sound to Windows until it is in the mix of the output in ARCTMIX_TEST_OUTPUT. Nothing else
     /// may play. Run it without the plug-in (app closed), with the plug-in (app closed) and with the app running: the
     /// difference is what the plug-in adds, less whatever the effect it replaces on that output added.
     /// Not covered, as all of it comes after the mix: USB, the wireless link and the headset itself.
