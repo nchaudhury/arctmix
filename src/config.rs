@@ -206,7 +206,14 @@ impl Config {
                 }
             }
         }
+        c.set_master(c.master); // the channel lines may come after the master's
         c
+    }
+
+    /// The master is a ceiling: lowering it takes louder channels down with it, raising it leaves them where they are.
+    pub fn set_master(&mut self, v: f32) {
+        self.master = v.clamp(0.0, 1.0);
+        self.volume = self.volume.map(|x| x.min(self.master));
     }
 
     /// What the audio thread needs for one channel. `flat` skips the EQ but not the level controls.
@@ -217,7 +224,7 @@ impl Config {
             1 => chatmix_gain(-self.chatmix),
             _ => 1.0,
         };
-        let gain = if muted || self.mute[ch] { 0.0 } else { mix * fader_gain(self.volume[ch]) * fader_gain(self.master) * 10f32.powf(e.boost / 20.0) };
+        let gain = if muted || self.mute[ch] { 0.0 } else { mix * fader_gain(self.volume[ch]) * 10f32.powf(e.boost / 20.0) };
         Params { bands: if flat { vec![] } else { e.active() }, gain, level: e.level }
     }
 
@@ -272,7 +279,8 @@ mod tests {
         let mut c = Config { chatmix: -0.25, lock_volume: true, replace_gg: true, ..Default::default() };
         c.eq[3].bands[4] = Band { on: false, kind: Kind::Notch, freq: 1234.5, gain: 0.0, q: 7.0 };
         c.eq[1].boost = 3.5;
-        (c.volume[2], c.mute[3], c.master, c.flat_when_off, c.exclusive) = (0.4, true, 0.9, true, false);
+        (c.volume[2], c.mute[3], c.flat_when_off, c.exclusive) = (0.4, true, true, false);
+        c.set_master(0.9);
         c.spare = "{0.0.0.00000000}.{abc}".into();
         c.set_route("My Game = 2.exe", 3);
         assert_eq!(Config::parse(&c.text()), c);
@@ -306,6 +314,17 @@ mod tests {
         assert_eq!(c.params(0, false, true).gain, 0.0);
         c.mute[2] = true;
         assert_eq!(c.params(2, false, false).gain, 0.0);
+    }
+
+    #[test]
+    fn channels_follow_the_master_down_but_not_up() {
+        let mut c = Config { volume: [1.0, 0.7, 0.3, 0.0], ..Default::default() };
+        c.set_master(0.5);
+        assert_eq!(c.volume, [0.5, 0.5, 0.3, 0.0]);
+        assert!((20.0 * c.params(0, false, false).gain.log10() + 10.5).abs() < 0.1, "the master must not count twice");
+        c.set_master(1.0);
+        assert_eq!(c.volume, [0.5, 0.5, 0.3, 0.0]);
+        assert_eq!(Config::parse("master = 0.4\ngame.volume = 0.8").volume, [0.4; CHANNELS]);
     }
 
     #[test]

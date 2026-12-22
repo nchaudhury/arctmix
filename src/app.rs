@@ -204,7 +204,7 @@ impl App {
                     if self.cfg.lock_volume {
                         let _ = run.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null());
                     } else {
-                        self.cfg.master = v;
+                        self.cfg.set_master(v);
                     }
                 }
                 // the spare output stays muted; a volume key that unmutes it is meant for us
@@ -316,7 +316,7 @@ impl App {
     }
 
     pub fn set_volume(&mut self, ch: usize, v: f32) {
-        self.cfg.volume[ch] = v.clamp(0.0, 1.0);
+        self.cfg.volume[ch] = v.clamp(0.0, self.cfg.master);
         self.apply();
     }
     pub fn toggle_mute(&mut self, ch: usize) {
@@ -342,7 +342,7 @@ impl App {
 
     /// Master is also the Windows volume, so volume keys and this fader always agree.
     pub fn set_master(&mut self, v: f32) {
-        self.cfg.master = v.clamp(0.0, 1.0);
+        self.cfg.set_master(v);
         if let Some(r) = &self.running {
             unsafe {
                 let _ = r.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null());
@@ -354,11 +354,12 @@ impl App {
         self.master_muted ^= true;
         self.apply();
     }
-    /// Locked, master goes to 100 % and volume keys can no longer move it.
+    /// Locked, every fader goes to 100 % and volume keys can no longer move the master.
     pub fn toggle_lock(&mut self) {
         self.cfg.lock_volume ^= true;
         if self.cfg.lock_volume {
             self.master_muted = false;
+            self.cfg.volume = [1.0; CHANNELS];
             self.set_master(1.0);
         }
     }

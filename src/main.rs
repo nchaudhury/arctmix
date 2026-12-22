@@ -178,6 +178,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     repaint(hwnd);
                 }
             }
+            WM_CAPTURECHANGED => {
+                with(|u| u.cancel());
+                repaint(hwnd);
+            }
             WM_MOUSELEAVE => {
                 with(|u| u.leave());
                 repaint(hwnd);
