@@ -55,10 +55,11 @@ fn repaint(hwnd: HWND) {
     }
 }
 /// Catches the volume keys while they would do nothing: hotkey 0 is down, 1 mute, 2 up.
-/// Runs on every tick: a key that another program holds is tried again until it is free.
+/// Runs on every tick: a key that another program holds is tried again until it is free. Also runs on news
+/// from Windows, so that a held volume-up key carries on once the spare output is at 100 %.
 fn volume_keys(hwnd: HWND) {
     thread_local!(static CAUGHT: std::cell::Cell<[bool; 3]> = const { std::cell::Cell::new([false; 3]) });
-    let Some(want) = with(|u| u.app.wants_keys) else { return };
+    let Some(want) = with(|u| u.app.wants_keys()) else { return };
     let mut caught = CAUGHT.get();
     for (id, key) in [VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP].into_iter().enumerate() {
         unsafe {
@@ -297,6 +298,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if with(|u| u.app.sync()) == Some(true) && visible(hwnd) {
                     repaint(hwnd);
                 }
+                volume_keys(hwnd);
             }
             WM_PLUGIN => {
                 with(|u| u.app.plugin_changed(wp.0 != 0));
