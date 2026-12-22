@@ -1109,6 +1109,10 @@ impl Ui {
             _ => {}
         }
     }
+    /// The control the keyboard is on; none once the mouse has been used.
+    pub fn focused(&self) -> Option<D2D_RECT_F> {
+        self.hots.iter().find(|h| Some(h.act) == self.focus).map(|h| h.r)
+    }
     /// Tab moves, Space or Enter presses, arrows change the focused control.
     pub fn key(&mut self, key: u16, shift: bool) -> After {
         const TAB: u16 = 9;
@@ -1406,5 +1410,8 @@ mod tests {
         assert_eq!(ui.focus, Some(Act::ChatMix));
         ui.key(0x27, false);
         assert!(ui.app.cfg.chatmix > 0.0);
+        assert!(ui.focused().is_some_and(|r| r.top > 560.0), "menus open at the focused control");
+        ui.down(500.0, 70.0);
+        assert!(ui.focused().is_none(), "and at the mouse again once it is used");
     }
 }
