@@ -6,3 +6,7 @@
 /progress.md
 /.planning
 /Screenshot *.png
+/.planning-reports
+# this PC has no MSVC build tools: local linker setup
+/.local
+/.cargo

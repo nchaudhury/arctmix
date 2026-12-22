@@ -1,0 +1,23 @@
+[package]
+name = "arctis"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Small mixer, EQ and headset control for the Arctis Nova Pro Wireless"
+
+[dependencies]
+windows = { version = "0.101.0", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
