@@ -17,11 +17,13 @@ use std::time::{Duration, Instant};
 
 pub const SIZE: (f32, f32) = (1000.0, 664.0);
 
-// neutral graphite, one amber accent, and pure black only for the status screen
+// neutral graphite, one amber accent for levels and what is switched on, and pure black only for the status screen
 const BG: u32 = 0x141415;
 const CARD: u32 = 0x1c1c1e;
 const RAISED: u32 = 0x29292c;
 const LINE: u32 = 0x303034;
+const HOVER: u32 = 0x3a3a3f; // a raised control under the mouse
+const PICKED: u32 = 0x4c4c52; // the chosen one of several options
 const TEXT: u32 = 0xededee;
 const SECOND: u32 = 0xb0b0b5;
 const MUTED: u32 = 0x8c8c93;
@@ -179,7 +181,7 @@ fn at(x: f32, y: f32) -> Vector2 {
     Vector2 { x, y }
 }
 
-const GRAPH: D2D_RECT_F = D2D_RECT_F { left: 64.0, top: 144.0, right: 976.0, bottom: 432.0 };
+const GRAPH: D2D_RECT_F = D2D_RECT_F { left: 64.0, top: 132.0, right: 976.0, bottom: 440.0 };
 const SPAN: f32 = 14.0; // dB above and below the middle, a little more than the 12 dB range
 fn graph_x(f: f32) -> f32 {
     GRAPH.left + (f / 20.0).log10() / 3.0 * (GRAPH.right - GRAPH.left)
@@ -439,7 +441,7 @@ impl Ui {
             if on {
                 ACCENT
             } else if over {
-                LINE
+                HOVER
             } else {
                 RAISED
             },
@@ -456,7 +458,7 @@ impl Ui {
             if on {
                 ACCENT
             } else if over {
-                LINE
+                HOVER
             } else {
                 RAISED
             },
@@ -483,27 +485,24 @@ impl Ui {
             let cell = rect(r.left + 2.0 + w * i as f32, r.top + 2.0, w, r.bottom - r.top - 4.0);
             let over = self.hot(cell, act(i), Drag::Click);
             if i == selected {
-                g.fill(cell, 6.0, ACCENT);
+                g.fill(cell, 6.0, PICKED);
             } else if over {
-                g.fill(cell, 6.0, LINE);
+                g.fill(cell, 6.0, HOVER);
             }
-            g.mid(o, &g.small, cell, if i == selected { ON_ACCENT } else { TEXT });
+            g.mid(o, &g.small, cell, if i == selected || over { TEXT } else { SECOND });
         }
     }
 
     // ---- header: navigation and the base station's screen ----
 
     fn header(&mut self, g: &Gfx) {
-        let mut x = 24.0;
-        for (page, name) in PAGES {
-            let w = 24.0 + name.len() as f32 * 7.6;
-            let r = rect(x, 20.0, w, 36.0);
+        for (i, (page, name)) in PAGES.into_iter().enumerate() {
+            let r = rect(24.0 + i as f32 * 92.0, 20.0, 88.0, 36.0);
             let over = self.hot(r, Act::Page(page), Drag::Click);
             if self.page == page {
                 g.fill(r, 8.0, RAISED);
             }
             g.mid(name, &g.title, r, if self.page == page || over { TEXT } else { MUTED });
-            x += w + 4.0;
         }
         let h = self.app.head;
         let r = rect(568.0, 16.0, 408.0, 44.0);
@@ -547,7 +546,7 @@ impl Ui {
         } else {
             return false;
         };
-        g.fill(rect(24.0, y, 952.0, 48.0), 10.0, CARD);
+        g.fill(rect(24.0, y, 952.0, 48.0), 14.0, CARD);
         g.left(text, &g.body, rect(44.0, y, 800.0, 48.0), TEXT);
         if rival {
             self.button(g, rect(856.0, y + 8.0, 104.0, 32.0), "Close it", Act::CloseRival, true);
@@ -595,7 +594,7 @@ impl Ui {
             let v = self.value(act).clamp(0.0, 1.0);
             for i in 0..=4 {
                 let y = top + len * i as f32 / 4.0;
-                g.line(at(x + 52.0, y), at(x + 60.0, y), LINE);
+                g.line(at(x + 48.0, y), at(x + 56.0, y), LINE);
             }
             // the master is a ceiling: a channel's track ends where its fader has to stop
             let ceiling = if master || mic { 1.0 } else { self.app.cfg.master };
@@ -610,9 +609,9 @@ impl Ui {
                 self.app.peaks[slot]
             };
             let lit = ((20.0 * peak.max(1e-4).log10() + 60.0) / 60.0).clamp(0.0, 1.0) * len;
-            g.fill(rect(x + 92.0, top, 4.0, len), 2.0, RAISED);
+            g.fill(rect(x + 96.0, top, 4.0, len), 2.0, RAISED);
             if lit > 1.0 {
-                g.fill(rect(x + 92.0, top + len - lit, 4.0, lit), 2.0, ACCENT);
+                g.fill(rect(x + 96.0, top + len - lit, 4.0, lit), 2.0, ACCENT);
             }
             let cap = rect(x + 62.0, y - 9.0, 28.0, 18.0);
             g.fill(cap, 5.0, if over { TEXT } else { 0xd2d2d6 });
@@ -622,7 +621,7 @@ impl Ui {
             g.mid(&format!("{:.0}%{max}", v * 100.0), &g.mono, rect(x, 356.0, 152.0, 24.0), if muted { MUTED } else { TEXT });
             let r = rect(x + 56.0, 384.0, 40.0, 32.0);
             let over = self.hot(r, mute, Drag::Click);
-            g.fill(r, 8.0, if over { LINE } else { RAISED });
+            g.fill(r, 8.0, if over { HOVER } else { RAISED });
             let icon = match (mic, muted) {
                 (true, true) => "\u{F781}",
                 (true, false) => "\u{E720}",
@@ -632,19 +631,19 @@ impl Ui {
             g.mid(icon, &g.icon, r, if muted { WARN } else { TEXT });
             g.line(at(x + 16.0, 432.0), at(x + 136.0, 432.0), LINE);
             if master {
-                g.left("Volume keys", &g.small, rect(x + 16.0, 440.0, 120.0, 20.0), MUTED);
-                g.left(if self.app.cfg.lock_volume { "Ignored" } else { "Move this fader" }, &g.small, rect(x + 16.0, 460.0, 128.0, 20.0), SECOND);
+                g.left("Volume keys", &g.small, rect(x + 16.0, 444.0, 120.0, 20.0), MUTED);
+                g.left(if self.app.cfg.lock_volume { "Ignored" } else { "Move this fader" }, &g.small, rect(x + 16.0, 464.0, 128.0, 20.0), SECOND);
                 let label = if self.app.cfg.lock_volume { "Locked at 100%" } else { "Lock at 100%" };
                 self.button(g, rect(x + 16.0, 496.0, 120.0, 32.0), label, Act::Lock, self.app.cfg.lock_volume);
             } else if mic {
-                g.left("Headset microphone", &g.small, rect(x + 16.0, 440.0, 128.0, 20.0), MUTED);
+                g.left("Headset microphone", &g.small, rect(x + 16.0, 444.0, 128.0, 20.0), MUTED);
                 if self.app.mic_blocked {
-                    g.left("Blocked by Windows", &g.small, rect(x + 16.0, 460.0, 128.0, 20.0), WARN);
+                    g.left("Blocked by Windows", &g.small, rect(x + 16.0, 464.0, 128.0, 20.0), WARN);
                 }
             } else {
                 let list: Vec<(usize, String)> = self.app.apps.iter().enumerate().filter(|a| a.1.channel == slot).map(|(i, a)| (i, a.name.clone())).collect();
                 if list.is_empty() {
-                    g.left("No programs", &g.small, rect(x + 16.0, 440.0, 120.0, 20.0), MUTED);
+                    g.left("No programs", &g.small, rect(x + 16.0, 444.0, 120.0, 20.0), MUTED);
                 }
                 let shown = if list.len() > 3 { 2 } else { list.len() };
                 let mut rows: Vec<(Act, String)> = list.iter().take(shown).map(|(i, name)| (Act::App(*i), name.clone())).collect();
@@ -652,7 +651,7 @@ impl Ui {
                     rows.push((Act::More(slot), format!("{} more", list.len() - shown)));
                 }
                 for (row, (act, name)) in rows.into_iter().enumerate() {
-                    let r = rect(x + 8.0, 438.0 + row as f32 * 32.0, 136.0, 28.0);
+                    let r = rect(x + 8.0, 440.0 + row as f32 * 32.0, 136.0, 28.0);
                     if self.hot(r, act, Drag::Click) {
                         g.fill(r, 6.0, RAISED);
                     }
@@ -695,15 +694,16 @@ impl Ui {
     }
 
     fn equalizer(&mut self, g: &Gfx) {
-        self.segments(g, rect(24.0, 88.0, 360.0, 36.0), &NAMES, self.channel, Act::Channel);
+        self.segments(g, rect(24.0, 80.0, 360.0, 36.0), &NAMES, self.channel, Act::Channel);
         let e = self.app.cfg.eq[self.channel].clone();
-        self.button(g, rect(716.0, 90.0, 72.0, 32.0), "Flat", Act::Flat, false);
-        self.button(g, rect(796.0, 90.0, 120.0, 32.0), "Default tuning", Act::Tuned, false);
-        self.switch(g, 936.0, 94.0, Act::EqOn, e.on);
+        self.button(g, rect(680.0, 82.0, 72.0, 32.0), "Flat", Act::Flat, false);
+        self.button(g, rect(760.0, 82.0, 120.0, 32.0), "Default tuning", Act::Tuned, false);
+        g.right("EQ", &g.small, rect(896.0, 86.0, 32.0, 24.0), SECOND);
+        self.switch(g, 936.0, 86.0, Act::EqOn, e.on);
 
-        g.fill(GRAPH, 12.0, CARD);
+        g.fill(GRAPH, 14.0, CARD);
         for d in [-12.0, -6.0, 0.0, 6.0, 12.0] {
-            g.line(at(GRAPH.left, graph_y(d)), at(GRAPH.right, graph_y(d)), if d == 0.0 { MUTED } else { LINE });
+            g.line(at(GRAPH.left, graph_y(d)), at(GRAPH.right, graph_y(d)), if d == 0.0 { PICKED } else { LINE });
             g.right(
                 &format!(
                     "{}{:.0}",
@@ -760,18 +760,18 @@ impl Ui {
 
         // the selected point
         let b = e.bands[self.point];
-        g.fill(rect(24.0, 464.0, 952.0, 64.0), 12.0, CARD);
-        g.left(&format!("Point {}", self.point + 1), &g.title, rect(44.0, 464.0, 72.0, 64.0), TEXT);
-        self.switch(g, 116.0, 484.0, Act::PointOn, b.on);
-        self.button(g, rect(172.0, 480.0, 96.0, 32.0), kind_name(b.kind), Act::PointKind, false);
+        g.fill(rect(24.0, 480.0, 952.0, 72.0), 14.0, CARD);
+        g.left(&format!("Point {}", self.point + 1), &g.title, rect(44.0, 480.0, 72.0, 72.0), TEXT);
+        self.switch(g, 116.0, 504.0, Act::PointOn, b.on);
+        self.button(g, rect(172.0, 500.0, 96.0, 32.0), kind_name(b.kind), Act::PointKind, false);
         let gain = if b.kind.has_gain() { db(b.gain) } else { "\u{2013}".into() };
         for (i, (act, name, val, from)) in
             [(Act::Freq, "Frequency", hz(b.freq), 0.0), (Act::Gain, "Gain", gain, 0.5), (Act::Q, "Q", format!("{:.2}", b.q), 0.0)].into_iter().enumerate()
         {
-            self.labelled(g, 300.0 + i as f32 * 224.0, 464.0, 196.0, act, name, &val, from);
+            self.labelled(g, 300.0 + i as f32 * 228.0, 484.0, 200.0, act, name, &val, from);
         }
         // the whole channel
-        g.fill(rect(24.0, 540.0, 952.0, 100.0), 12.0, CARD);
+        g.fill(rect(24.0, 568.0, 952.0, 72.0), 14.0, CARD);
         let level = if e.level == 0.0 { "Off".into() } else { format!("{:.0}%", e.level * 100.0) };
         for (i, (act, name, val, from)) in [
             (Act::Tone(0), "Bass", db(e.tone[0]), 0.5),
@@ -783,7 +783,7 @@ impl Ui {
         .into_iter()
         .enumerate()
         {
-            self.labelled(g, 44.0 + i as f32 * 184.0, 558.0, 160.0, act, name, &val, from);
+            self.labelled(g, 44.0 + i as f32 * 188.0, 572.0, 160.0, act, name, &val, from);
         }
     }
 
@@ -816,10 +816,10 @@ impl Ui {
         for (i, f) in FIELDS.iter().enumerate() {
             let (x, row) = (24.0 + (i / 7) as f32 * 484.0, (i % 7) as f32);
             if row == 0.0 {
-                g.fill(rect(x, 80.0, 468.0, 500.0), 14.0, CARD);
+                g.fill(rect(x, 80.0, 468.0, 496.0), 14.0, CARD);
                 g.left(f.group, &g.title, rect(x + 20.0, 88.0, 200.0, 40.0), TEXT);
             }
-            let y = 136.0 + row * 62.0;
+            let y = 136.0 + row * 64.0;
             let v = self.field(i);
             g.left(f.label, &g.body, rect(x + 20.0, y, 160.0, 36.0), if live { SECOND } else { MUTED });
             if !live {
@@ -827,7 +827,7 @@ impl Ui {
                 continue;
             }
             if f.options.is_empty() {
-                self.slider(g, x + 188.0, y + 18.0, 216.0, Act::FieldSlide(i), 0.0);
+                self.slider(g, x + 180.0, y + 18.0, 224.0, Act::FieldSlide(i), 0.0);
                 g.right(&v.to_string(), &g.mono, rect(x + 412.0, y, 36.0, 36.0), TEXT);
             } else {
                 self.segments(g, rect(x + 180.0, y, 268.0, 36.0), f.options, v as usize, |n| Act::Field(i, n as u8));
@@ -864,7 +864,7 @@ impl Ui {
             (
                 Act::Lock,
                 "Lock volume at 100%",
-                "Sets the master and all channels to 100%. Volume keys and other programs can no longer change it; the channel faders still work",
+                "Sets the master and all channels to 100%. Volume keys and other programs cannot change it, but the channel faders still work",
                 self.app.cfg.lock_volume,
             ),
             (
@@ -873,12 +873,7 @@ impl Ui {
                 "For speakers on the base station's line out, which need no headphone tuning",
                 self.app.cfg.flat_when_off,
             ),
-            (
-                Act::ReplaceRival,
-                "Close other headset software at startup",
-                "Only matters while such software is installed. It would overwrite the headset's settings",
-                self.app.cfg.close_rival,
-            ),
+            (Act::ReplaceRival, "Close other headset software at startup", "Such software would overwrite the headset's settings", self.app.cfg.close_rival),
         ];
         g.fill(rect(24.0, 80.0, 952.0, 480.0), 14.0, CARD);
         for (i, (act, title, help, on)) in rows.into_iter().enumerate() {
