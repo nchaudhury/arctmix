@@ -55,16 +55,22 @@ fn repaint(hwnd: HWND) {
     }
 }
 /// Catches the volume keys while they would do nothing: hotkey 0 is down, 1 mute, 2 up.
+/// Runs on every tick: a key that another program holds is tried again until it is free.
 fn volume_keys(hwnd: HWND) {
-    thread_local!(static CAUGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-    let want = with(|u| u.app.wants_keys).unwrap_or(CAUGHT.get());
-    if want != CAUGHT.replace(want) {
-        for (id, key) in [VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP].into_iter().enumerate() {
-            unsafe {
-                let _ = if want { RegisterHotKey(Some(hwnd), id as i32, HOT_KEY_MODIFIERS(0), key.0 as u32) } else { UnregisterHotKey(Some(hwnd), id as i32) };
+    thread_local!(static CAUGHT: std::cell::Cell<[bool; 3]> = const { std::cell::Cell::new([false; 3]) });
+    let Some(want) = with(|u| u.app.wants_keys) else { return };
+    let mut caught = CAUGHT.get();
+    for (id, key) in [VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP].into_iter().enumerate() {
+        unsafe {
+            if want && !caught[id] {
+                caught[id] = RegisterHotKey(Some(hwnd), id as i32, HOT_KEY_MODIFIERS(0), key.0 as u32).is_ok();
+            } else if !want && caught[id] {
+                let _ = UnregisterHotKey(Some(hwnd), id as i32);
+                caught[id] = false;
             }
         }
     }
+    CAUGHT.set(caught);
 }
 fn visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
