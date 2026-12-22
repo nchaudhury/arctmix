@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 // a misspelt or unimported message constant in a `match` would silently catch everything
 #![deny(unreachable_patterns, non_snake_case, unused_variables)]
+// Sonar's filters use Q 0.707, not the square root of one half
+#![allow(clippy::approx_constant)]
 mod app;
 mod audio;
 mod config;
@@ -14,8 +16,13 @@ mod ui;
 use std::cell::RefCell;
 use std::sync::Mutex;
 use ui::{After, Page, Ui};
-use windows::Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{Com::*, LibraryLoader::GetModuleHandleW, Power::*, Threading::*},
-    Devices::HumanInterfaceDevice::GUID_DEVINTERFACE_HID, UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
+use windows::Win32::{
+    Devices::HumanInterfaceDevice::GUID_DEVINTERFACE_HID,
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    System::{Com::*, LibraryLoader::GetModuleHandleW, Power::*, Threading::*},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
 use windows::core::{HSTRING, Result, w};
 
 const WM_TRAY: u32 = WM_APP;
@@ -32,37 +39,57 @@ static HEAD: Mutex<Option<hid::State>> = Mutex::new(None);
 static WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// None when called re-entrantly, for example from a menu's own message loop while drawing.
-fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> { UI.with(|u| u.try_borrow_mut().ok()?.as_mut().map(f)) }
-fn repaint(hwnd: HWND) { unsafe { let _ = InvalidateRect(Some(hwnd), None, false); } }
-fn visible(hwnd: HWND) -> bool { unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } }
-
-fn open(hwnd: HWND) { unsafe {
-    let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
-    let _ = SetForegroundWindow(hwnd);
-    SetTimer(Some(hwnd), METERS, 50, None);
-    with(|u| u.app.tick(true));
-    repaint(hwnd);
-}}
-
-fn menu(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize { unsafe {
-    let Ok(m) = CreatePopupMenu() else { return 0 };
-    for (id, text, checked) in items {
-        let _ = if text.is_empty() { AppendMenuW(m, MF_SEPARATOR, 0, None) } else { AppendMenuW(m, if *checked { MF_CHECKED } else { MF_STRING }, *id, &HSTRING::from(*text)) };
+fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    UI.with(|u| u.try_borrow_mut().ok()?.as_mut().map(f))
+}
+fn repaint(hwnd: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
-    let mut p = POINT::default();
-    let _ = GetCursorPos(&mut p);
-    let _ = SetForegroundWindow(hwnd); // otherwise the menu stays open after a click elsewhere
-    let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None);
-    let _ = DestroyMenu(m);
-    r.0 as usize
-}}
+}
+fn visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+fn open(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(hwnd);
+        SetTimer(Some(hwnd), METERS, 50, None);
+        with(|u| u.app.tick(true));
+        repaint(hwnd);
+    }
+}
+
+fn menu(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return 0 };
+        for (id, text, checked) in items {
+            let _ = if text.is_empty() {
+                AppendMenuW(m, MF_SEPARATOR, 0, None)
+            } else {
+                AppendMenuW(m, if *checked { MF_CHECKED } else { MF_STRING }, *id, &HSTRING::from(*text))
+            };
+        }
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(hwnd); // otherwise the menu stays open after a click elsewhere
+        let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None);
+        let _ = DestroyMenu(m);
+        r.0 as usize
+    }
+}
 
 fn after(hwnd: HWND, a: After) {
     if let After::AppMenu(i) = a {
-        let Some(Some((pid, at, devices))) = with(|u| Some((u.app.apps.get(i)?.pid, u.app.apps[i].device, u.app.devs.as_ref()?.channels.clone()))) else { return };
+        let Some(Some((pid, at, devices))) = with(|u| Some((u.app.apps.get(i)?.pid, u.app.apps[i].device, u.app.devs.as_ref()?.channels.clone()))) else {
+            return;
+        };
         let names: Vec<(usize, &str, bool)> = (0..4).map(|c| (c + 1, config::NAMES[c], c == at)).collect();
         let pick = menu(hwnd, &names);
-        if pick > 0 && pick - 1 != at { let _ = route::send_app(pid, &devices[pick - 1]); }
+        if pick > 0 && pick - 1 != at {
+            let _ = route::send_app(pid, &devices[pick - 1]);
+        }
     }
     repaint(hwnd);
 }
@@ -70,120 +97,244 @@ fn after(hwnd: HWND, a: After) {
 fn tray_menu(hwnd: HWND) {
     let Some((anc, present, lock)) = with(|u| (u.app.head.anc as usize, u.app.head.present && !u.app.gg, u.app.cfg.lock_volume)) else { return };
     let mut items = vec![(1, "Open", false), (0, "", false)];
-    if present { items.extend([(10, "Noise cancelling off", anc == 0), (11, "Transparency", anc == 1), (12, "Noise cancelling on", anc == 2), (0, "", false)]); }
+    if present {
+        items.extend([(10, "Noise cancelling off", anc == 0), (11, "Transparency", anc == 1), (12, "Noise cancelling on", anc == 2), (0, "", false)]);
+    }
     items.extend([(2, "Lock volume at 100%", lock), (0, "", false), (3, "Quit", false)]);
     match menu(hwnd, &items) {
         1 => open(hwnd),
-        2 => { with(|u| u.app.toggle_lock()); repaint(hwnd) }
-        3 => unsafe { let _ = DestroyWindow(hwnd); },
-        n @ 10..=12 => { with(|u| if let Some(h) = &u.app.headset { h.set(hid::Set::Anc(n as u8 - 10)); }); }
+        2 => {
+            with(|u| u.app.toggle_lock());
+            repaint(hwnd)
+        }
+        3 => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+        n @ 10..=12 => {
+            with(|u| {
+                if let Some(h) = &u.app.headset {
+                    h.set(hid::Set::Anc(n as u8 - 10));
+                }
+            });
+        }
         _ => {}
     }
 }
 
-unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT { unsafe {
-    let k = 96.0 / GetDpiForWindow(hwnd).max(96) as f32;
-    let (px, py) = ((lp.0 as i16) as f32 * k, ((lp.0 >> 16) as i16) as f32 * k);
-    match msg {
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            BeginPaint(hwnd, &mut ps);
-            with(|u| u.paint(hwnd));
-            let _ = EndPaint(hwnd, &ps);
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let k = 96.0 / GetDpiForWindow(hwnd).max(96) as f32;
+        let (px, py) = ((lp.0 as i16) as f32 * k, ((lp.0 >> 16) as i16) as f32 * k);
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                BeginPaint(hwnd, &mut ps);
+                with(|u| u.paint(hwnd));
+                let _ = EndPaint(hwnd, &ps);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_LBUTTONDOWN => {
+                SetCapture(hwnd);
+                if let Some(a) = with(|u| u.down(px, py)) {
+                    after(hwnd, a);
+                }
+            }
+            WM_LBUTTONDBLCLK => {
+                SetCapture(hwnd);
+                with(|u| u.reset_at(px, py));
+                repaint(hwnd);
+            }
+            WM_LBUTTONUP => {
+                let a = with(|u| u.up(px, py));
+                let _ = ReleaseCapture();
+                if let Some(a) = a {
+                    after(hwnd, a);
+                }
+            }
+            WM_MOUSEMOVE => {
+                let _ =
+                    TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 });
+                if with(|u| u.moved(px, py)) == Some(true) {
+                    repaint(hwnd);
+                }
+            }
+            WM_MOUSELEAVE => {
+                with(|u| u.leave());
+                repaint(hwnd);
+            }
+            WM_MOUSEWHEEL => {
+                let mut p = POINT { x: (lp.0 as i16) as i32, y: ((lp.0 >> 16) as i16) as i32 };
+                let _ = ScreenToClient(hwnd, &mut p);
+                with(|u| u.wheel(p.x as f32 * k, p.y as f32 * k, ((wp.0 >> 16) as i16) as f32 / 120.0));
+                repaint(hwnd);
+            }
+            WM_KEYDOWN => {
+                if let Some(a) = with(|u| u.key(wp.0 as u16, GetKeyState(VK_SHIFT.0 as i32) < 0)) {
+                    after(hwnd, a);
+                }
+            }
+            WM_TIMER if wp.0 == TICK => {
+                let show = visible(hwnd);
+                if with(|u| u.app.tick(show) | u.revealed()) == Some(true) && show {
+                    repaint(hwnd);
+                }
+            }
+            WM_TIMER if wp.0 == METERS => {
+                if with(|u| {
+                    let old = u.app.peaks;
+                    u.app.read_peaks();
+                    u.page == Page::Mixer && old != u.app.peaks
+                }) == Some(true)
+                {
+                    repaint(hwnd);
+                }
+            }
+            // devices need a moment after a change; restart once things are quiet
+            WM_TIMER if wp.0 == SETTLE => {
+                let _ = KillTimer(Some(hwnd), SETTLE);
+                with(|u| u.app.reset());
+            }
+            WM_POWERBROADCAST => {
+                if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+                    SetTimer(Some(hwnd), SETTLE, 1500, None);
+                }
+                return LRESULT(1);
+            }
+            WM_DEVICECHANGE => {
+                if wp.0 as u32 == DBT_DEVICEARRIVAL || wp.0 as u32 == DBT_DEVICEREMOVECOMPLETE {
+                    SetTimer(Some(hwnd), SETTLE, 1500, None);
+                }
+                return LRESULT(1);
+            }
+            WM_HEADSET => {
+                if let Some(s) = HEAD.lock().unwrap().take() {
+                    with(|u| u.app.head_changed(s));
+                    tray::update(hwnd, &s, false);
+                }
+                if visible(hwnd) {
+                    repaint(hwnd);
+                }
+            }
+            WM_TRAY => match lp.0 as u32 & 0xffff {
+                WM_CONTEXTMENU => tray_menu(hwnd),
+                WM_LBUTTONUP | 0x401 => open(hwnd),
+                _ => {}
+            },
+            WM_OPEN => open(hwnd),
+            WM_DPICHANGED => {
+                let r = *(lp.0 as *const RECT);
+                with(|u| u.drop_gfx());
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                refresh_tray(hwnd, false);
+            }
+            WM_SETTINGCHANGE => refresh_tray(hwnd, false),
+            // the window hides; sound and tray keep going. Dropping the drawing surface returns its memory
+            WM_CLOSE => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = KillTimer(Some(hwnd), METERS);
+                with(|u| u.drop_gfx());
+            }
+            WM_QUERYENDSESSION => return LRESULT(1),
+            WM_ENDSESSION => {
+                if wp.0 != 0 {
+                    UI.with(|u| u.try_borrow_mut().ok().and_then(|mut u| u.take()));
+                }
+            }
+            WM_DESTROY => {
+                tray::remove(hwnd);
+                let ui = UI.with(|u| u.try_borrow_mut().ok().and_then(|mut u| u.take()));
+                drop(ui);
+                PostQuitMessage(0);
+            }
+            m if m == tray::taskbar_created() => refresh_tray(hwnd, true),
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
-        WM_ERASEBKGND => return LRESULT(1),
-        WM_LBUTTONDOWN => { SetCapture(hwnd); if let Some(a) = with(|u| u.down(px, py)) { after(hwnd, a); } }
-        WM_LBUTTONDBLCLK => { SetCapture(hwnd); with(|u| u.reset_at(px, py)); repaint(hwnd); }
-        WM_LBUTTONUP => { let a = with(|u| u.up(px, py)); let _ = ReleaseCapture(); if let Some(a) = a { after(hwnd, a); } }
-        WM_MOUSEMOVE => {
-            let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 });
-            if with(|u| u.moved(px, py)) == Some(true) { repaint(hwnd); }
-        }
-        WM_MOUSELEAVE => { with(|u| u.leave()); repaint(hwnd); }
-        WM_MOUSEWHEEL => {
-            let mut p = POINT { x: (lp.0 as i16) as i32, y: ((lp.0 >> 16) as i16) as i32 };
-            let _ = ScreenToClient(hwnd, &mut p);
-            with(|u| u.wheel(p.x as f32 * k, p.y as f32 * k, ((wp.0 >> 16) as i16) as f32 / 120.0));
-            repaint(hwnd);
-        }
-        WM_KEYDOWN => { if let Some(a) = with(|u| u.key(wp.0 as u16, GetKeyState(VK_SHIFT.0 as i32) < 0)) { after(hwnd, a); } }
-        WM_TIMER if wp.0 == TICK => {
-            let show = visible(hwnd);
-            if with(|u| u.app.tick(show) | u.revealed()) == Some(true) && show { repaint(hwnd); }
-        }
-        WM_TIMER if wp.0 == METERS => {
-            if with(|u| { let old = u.app.peaks; u.app.read_peaks(); u.page == Page::Mixer && old != u.app.peaks }) == Some(true) { repaint(hwnd); }
-        }
-        // devices need a moment after a change; restart once things are quiet
-        WM_TIMER if wp.0 == SETTLE => { let _ = KillTimer(Some(hwnd), SETTLE); with(|u| u.app.reset()); }
-        WM_POWERBROADCAST => { if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC { SetTimer(Some(hwnd), SETTLE, 1500, None); } return LRESULT(1); }
-        WM_DEVICECHANGE => { if wp.0 as u32 == DBT_DEVICEARRIVAL || wp.0 as u32 == DBT_DEVICEREMOVECOMPLETE { SetTimer(Some(hwnd), SETTLE, 1500, None); } return LRESULT(1); }
-        WM_HEADSET => {
-            if let Some(s) = HEAD.lock().unwrap().take() { with(|u| u.app.head_changed(s)); tray::update(hwnd, &s, false); }
-            if visible(hwnd) { repaint(hwnd); }
-        }
-        WM_TRAY => match lp.0 as u32 & 0xffff { WM_CONTEXTMENU => tray_menu(hwnd), WM_LBUTTONUP | 0x401 => open(hwnd), _ => {} },
-        WM_OPEN => open(hwnd),
-        WM_DPICHANGED => {
-            let r = *(lp.0 as *const RECT);
-            with(|u| u.drop_gfx());
-            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            refresh_tray(hwnd, false);
-        }
-        WM_SETTINGCHANGE => refresh_tray(hwnd, false),
-        // the window hides; sound and tray keep going. Dropping the drawing surface returns its memory
-        WM_CLOSE => { let _ = ShowWindow(hwnd, SW_HIDE); let _ = KillTimer(Some(hwnd), METERS); with(|u| u.drop_gfx()); }
-        WM_QUERYENDSESSION => return LRESULT(1),
-        WM_ENDSESSION => { if wp.0 != 0 { UI.with(|u| u.try_borrow_mut().ok().and_then(|mut u| u.take())); } }
-        WM_DESTROY => { tray::remove(hwnd); let ui = UI.with(|u| u.try_borrow_mut().ok().and_then(|mut u| u.take())); drop(ui); PostQuitMessage(0); }
-        m if m == tray::taskbar_created() => refresh_tray(hwnd, true),
-        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        LRESULT(0)
     }
-    LRESULT(0)
-}}
+}
 
-fn refresh_tray(hwnd: HWND, add: bool) { if let Some(s) = with(|u| u.app.head) { tray::update(hwnd, &s, add); } }
-
-fn main() -> Result<()> { unsafe {
-    let _one = CreateMutexW(None, false, w!(r"Local\arctis-nova-pro-app"))?;
-    if GetLastError() == ERROR_ALREADY_EXISTS {
-        if let Ok(h) = FindWindowW(w!("arctis"), None) { let _ = PostMessageW(Some(h), WM_OPEN, WPARAM(0), LPARAM(0)); }
-        return Ok(());
+fn refresh_tray(hwnd: HWND, add: bool) {
+    if let Some(s) = with(|u| u.app.head) {
+        tray::update(hwnd, &s, add);
     }
-    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-    let inst = GetModuleHandleW(None)?.into();
-    let icon = tray::app_icon(64);
-    RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("arctis"), hCursor: LoadCursorW(None, IDC_ARROW)?, hIcon: icon, ..Default::default() });
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    let dpi = GetDpiForSystem();
-    let px = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
-    let mut r = RECT { left: 0, top: 0, right: px(ui::SIZE.0), bottom: px(ui::SIZE.1) };
-    AdjustWindowRectExForDpi(&mut r, style, false, Default::default(), dpi)?;
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    let mut area = RECT::default();
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&raw mut area).cast()), Default::default())?;
-    let hwnd = CreateWindowExW(Default::default(), w!("arctis"), TITLE, style, (area.left + area.right - w) / 2, (area.top + area.bottom - h) / 2, w, h, None, None, Some(inst), None)?;
-    let (dark, caption) = (1i32, 0x00151414u32); // title bar in the window's own colour (BGR)
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&raw const caption).cast(), 4);
+}
 
-    WINDOW.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
-    let headset = hid::Headset::start(|s| {
-        *HEAD.lock().unwrap() = Some(s);
-        let h = HWND(WINDOW.load(std::sync::atomic::Ordering::Acquire) as _);
-        let _ = PostMessageW(Some(h), WM_HEADSET, WPARAM(0), LPARAM(0));
-    }).ok();
-    UI.set(Some(Ui::new(app::App::new(headset))));
-    tray::update(hwnd, &Default::default(), true);
-    let filter = DEV_BROADCAST_DEVICEINTERFACE_W { dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32, dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0, dbcc_classguid: GUID_DEVINTERFACE_HID, ..Default::default() };
-    let _dev = RegisterDeviceNotificationW(HANDLE(hwnd.0), (&raw const filter).cast(), DEVICE_NOTIFY_WINDOW_HANDLE)?;
-    let _power = RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE)?;
-    SetTimer(Some(hwnd), TICK, 500, None);
-    with(|u| u.app.tick(false));
-    if !std::env::args().any(|a| a == "--tray") { open(hwnd); }
+fn main() -> Result<()> {
+    unsafe {
+        let _one = CreateMutexW(None, false, w!(r"Local\arctis-nova-pro-app"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = FindWindowW(w!("arctis"), None) {
+                let _ = PostMessageW(Some(h), WM_OPEN, WPARAM(0), LPARAM(0));
+            }
+            return Ok(());
+        }
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+        let inst = GetModuleHandleW(None)?.into();
+        let icon = tray::app_icon(64);
+        RegisterClassW(&WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(proc),
+            hInstance: inst,
+            lpszClassName: w!("arctis"),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: icon,
+            ..Default::default()
+        });
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let dpi = GetDpiForSystem();
+        let px = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
+        let mut r = RECT { left: 0, top: 0, right: px(ui::SIZE.0), bottom: px(ui::SIZE.1) };
+        AdjustWindowRectExForDpi(&mut r, style, false, Default::default(), dpi)?;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let mut area = RECT::default();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&raw mut area).cast()), Default::default())?;
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            w!("arctis"),
+            TITLE,
+            style,
+            (area.left + area.right - w) / 2,
+            (area.top + area.bottom - h) / 2,
+            w,
+            h,
+            None,
+            None,
+            Some(inst),
+            None,
+        )?;
+        let (dark, caption) = (1i32, 0x00151414u32); // title bar in the window's own colour (BGR)
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&raw const caption).cast(), 4);
 
-    let mut m = MSG::default();
-    while GetMessageW(&mut m, None, 0, 0).as_bool() { let _ = TranslateMessage(&m); DispatchMessageW(&m); }
-    Ok(())
-}}
+        WINDOW.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
+        let headset = hid::Headset::start(|s| {
+            *HEAD.lock().unwrap() = Some(s);
+            let h = HWND(WINDOW.load(std::sync::atomic::Ordering::Acquire) as _);
+            let _ = PostMessageW(Some(h), WM_HEADSET, WPARAM(0), LPARAM(0));
+        })
+        .ok();
+        UI.set(Some(Ui::new(app::App::new(headset))));
+        tray::update(hwnd, &Default::default(), true);
+        let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+            dbcc_classguid: GUID_DEVINTERFACE_HID,
+            ..Default::default()
+        };
+        let _dev = RegisterDeviceNotificationW(HANDLE(hwnd.0), (&raw const filter).cast(), DEVICE_NOTIFY_WINDOW_HANDLE)?;
+        let _power = RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE)?;
+        SetTimer(Some(hwnd), TICK, 500, None);
+        with(|u| u.app.tick(false));
+        if !std::env::args().any(|a| a == "--tray") {
+            open(hwnd);
+        }
+
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        Ok(())
+    }
+}

@@ -5,10 +5,23 @@ use std::path::PathBuf;
 
 pub const NAMES: [&str; 5] = ["Game", "Chat", "Media", "Aux", "Mic"];
 pub const MIC: usize = 4;
-const KINDS: [(Kind, &str); 6] = [(Kind::Peak, "peak"), (Kind::LowShelf, "lowshelf"), (Kind::HighShelf, "highshelf"), (Kind::LowPass, "lowpass"), (Kind::HighPass, "highpass"), (Kind::Notch, "notch")];
+const KINDS: [(Kind, &str); 6] = [
+    (Kind::Peak, "peak"),
+    (Kind::LowShelf, "lowshelf"),
+    (Kind::HighShelf, "highshelf"),
+    (Kind::LowPass, "lowpass"),
+    (Kind::HighPass, "highpass"),
+    (Kind::Notch, "notch"),
+];
 
 #[derive(Clone, PartialEq, Debug)]
-pub struct Eq { pub on: bool, pub bands: [Band; 10], pub tone: [f32; 3], pub boost: f32, pub level: f32 }
+pub struct Eq {
+    pub on: bool,
+    pub bands: [Band; 10],
+    pub tone: [f32; 3],
+    pub boost: f32,
+    pub level: f32,
+}
 
 impl Eq {
     pub fn flat() -> Self {
@@ -18,13 +31,29 @@ impl Eq {
     /// The tuning this app was built around, for the Arctis Nova Pro Wireless.
     pub fn tuned(bass: f32) -> Self {
         use Kind::*;
-        let bands = [(LowShelf, 100.0, 2.0, 0.5), (Peak, 370.0, 4.0, 1.815), (Peak, 950.0, -3.5, 1.0), (Peak, 1500.0, 2.0, 2.0), (Peak, 2500.0, -2.0, 1.5),
-            (Peak, 4000.0, 2.0, 4.0), (HighShelf, 5300.0, 4.0, 0.5), (Peak, 7350.0, 5.0, 3.5), (Peak, 8500.0, -4.0, 5.0), (Peak, 10800.0, -8.0, 2.0)];
+        let bands = [
+            (LowShelf, 100.0, 2.0, 0.5),
+            (Peak, 370.0, 4.0, 1.815),
+            (Peak, 950.0, -3.5, 1.0),
+            (Peak, 1500.0, 2.0, 2.0),
+            (Peak, 2500.0, -2.0, 1.5),
+            (Peak, 4000.0, 2.0, 4.0),
+            (HighShelf, 5300.0, 4.0, 0.5),
+            (Peak, 7350.0, 5.0, 3.5),
+            (Peak, 8500.0, -4.0, 5.0),
+            (Peak, 10800.0, -8.0, 2.0),
+        ];
         Self { bands: bands.map(|(k, f, g, q)| Band::new(k, f, g, q)), tone: [bass, 0.0, 0.0], ..Self::flat() }
     }
     pub fn active(&self) -> Vec<Band> {
-        if !self.on { return vec![]; }
-        self.bands.into_iter().chain(tone_bands(self.tone)).filter(|b| b.on && (b.gain != 0.0 || matches!(b.kind, Kind::LowPass | Kind::HighPass | Kind::Notch))).collect()
+        if !self.on {
+            return vec![];
+        }
+        self.bands
+            .into_iter()
+            .chain(tone_bands(self.tone))
+            .filter(|b| b.on && (b.gain != 0.0 || matches!(b.kind, Kind::LowPass | Kind::HighPass | Kind::Notch)))
+            .collect()
     }
 }
 
@@ -39,12 +68,18 @@ pub struct Config {
 }
 
 impl Default for Config {
-    fn default() -> Self { Self { eq: [Eq::tuned(2.0), Eq::flat(), Eq::tuned(3.0), Eq::flat(), Eq::flat()], chatmix: 0.0, lock_volume: false, replace_gg: false } }
+    fn default() -> Self {
+        Self { eq: [Eq::tuned(2.0), Eq::flat(), Eq::tuned(3.0), Eq::flat(), Eq::flat()], chatmix: 0.0, lock_volume: false, replace_gg: false }
+    }
 }
 
 impl Config {
-    pub fn path() -> PathBuf { PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("arctis").join("config.txt") }
-    pub fn load() -> Self { std::fs::read_to_string(Self::path()).map(|s| Self::parse(&s)).unwrap_or_default() }
+    pub fn path() -> PathBuf {
+        PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("arctis").join("config.txt")
+    }
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path()).map(|s| Self::parse(&s)).unwrap_or_default()
+    }
     /// Writes a temporary file first, so a crash cannot leave half a config.
     pub fn save(&self) -> std::io::Result<()> {
         let path = Self::path();
@@ -74,7 +109,11 @@ impl Config {
         for line in text.lines() {
             let Some((key, v)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else { continue };
             match key {
-                "chatmix" => if let Some(x) = num(v, -1.0, 1.0) { c.chatmix = x },
+                "chatmix" => {
+                    if let Some(x) = num(v, -1.0, 1.0) {
+                        c.chatmix = x
+                    }
+                }
                 "lock_volume" => c.lock_volume = v == "true",
                 "replace_gg" => c.replace_gg = v == "true",
                 _ => {
@@ -83,13 +122,27 @@ impl Config {
                     let parts: Vec<&str> = v.split_whitespace().collect();
                     match (field, parts.as_slice()) {
                         ("on", _) => e.on = v == "true",
-                        ("boost", [b]) => if let Some(x) = num(b, 0.0, 12.0) { e.boost = x },
-                        ("level", [l]) => if let Some(x) = num(l, 0.0, 1.0) { e.level = x },
-                        ("tone", [b, m, t]) => if let (Some(b), Some(m), Some(t)) = (num(b, -12.0, 12.0), num(m, -12.0, 12.0), num(t, -12.0, 12.0)) { e.tone = [b, m, t] },
+                        ("boost", [b]) => {
+                            if let Some(x) = num(b, 0.0, 12.0) {
+                                e.boost = x
+                            }
+                        }
+                        ("level", [l]) => {
+                            if let Some(x) = num(l, 0.0, 1.0) {
+                                e.level = x
+                            }
+                        }
+                        ("tone", [b, m, t]) => {
+                            if let (Some(b), Some(m), Some(t)) = (num(b, -12.0, 12.0), num(m, -12.0, 12.0), num(t, -12.0, 12.0)) {
+                                e.tone = [b, m, t]
+                            }
+                        }
                         (band, [on, kind, f, g, q]) => {
                             let slot = band.strip_prefix("band").and_then(|n| n.parse::<usize>().ok()).and_then(|n| e.bands.get_mut(n.wrapping_sub(1)));
                             let kind = KINDS.iter().find(|k| k.1 == *kind).map(|k| k.0);
-                            if let (Some(slot), Some(kind), Some(freq), Some(gain), Some(q)) = (slot, kind, num(f, 20.0, 20_000.0), num(g, -12.0, 12.0), num(q, 0.5, 10.0)) {
+                            if let (Some(slot), Some(kind), Some(freq), Some(gain), Some(q)) =
+                                (slot, kind, num(f, 20.0, 20_000.0), num(g, -12.0, 12.0), num(q, 0.5, 10.0))
+                            {
                                 *slot = Band { on: *on == "on", kind, freq, gain, q };
                             }
                         }
@@ -104,16 +157,25 @@ impl Config {
     /// What the audio thread needs for one channel.
     pub fn params(&self, ch: usize) -> Params {
         let e = &self.eq[ch];
-        let mix = match ch { 0 => chatmix_gain(self.chatmix), 1 => chatmix_gain(-self.chatmix), _ => 1.0 };
+        let mix = match ch {
+            0 => chatmix_gain(self.chatmix),
+            1 => chatmix_gain(-self.chatmix),
+            _ => 1.0,
+        };
         Params { bands: e.active(), gain: mix * 10f32.powf(e.boost / 20.0), level: e.level }
     }
 }
 
 /// Sonar's ChatMix law: only the side the slider moves away from gets quieter.
-fn chatmix_gain(toward_other: f32) -> f32 { let b = toward_other.clamp(0.0, 1.0); (1.0 - b) / (1.0 + b) }
+fn chatmix_gain(toward_other: f32) -> f32 {
+    let b = toward_other.clamp(0.0, 1.0);
+    (1.0 - b) / (1.0 + b)
+}
 
 /// The headset dial reports game and chat 0..=100 with one side at 100.
-pub fn dial_to_chatmix([game, chat]: [u8; 2]) -> f32 { (chat as f32 - game as f32) / 100.0 }
+pub fn dial_to_chatmix([game, chat]: [u8; 2]) -> f32 {
+    (chat as f32 - game as f32) / 100.0
+}
 
 #[cfg(test)]
 mod tests {
@@ -129,7 +191,9 @@ mod tests {
 
     #[test]
     fn damaged_settings_never_reach_the_audio() {
-        let c = Config::parse("chatmix = NaN\ngame.boost = 900\ngame.band1 = on peak inf 5 1\ngame.band2 = on peak 99999 -80 0\ngame.band99 = on peak 1 1 1\nnonsense\ngame.tone = 1 2");
+        let c = Config::parse(
+            "chatmix = NaN\ngame.boost = 900\ngame.band1 = on peak inf 5 1\ngame.band2 = on peak 99999 -80 0\ngame.band99 = on peak 1 1 1\nnonsense\ngame.tone = 1 2",
+        );
         let d = Config::default();
         assert_eq!((c.chatmix, c.eq[0].boost, c.eq[0].bands[0], c.eq[0].tone), (0.0, 12.0, d.eq[0].bands[0], d.eq[0].tone));
         assert_eq!((c.eq[0].bands[1].freq, c.eq[0].bands[1].gain, c.eq[0].bands[1].q), (20_000.0, -12.0, 0.5));

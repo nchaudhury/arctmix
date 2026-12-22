@@ -3,6 +3,7 @@ name = "arctis"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/nchaudhury/arctisProDriver"
 description = "Small mixer, EQ and headset control for the Arctis Nova Pro Wireless"
 
 [dependencies]
@@ -41,6 +42,9 @@ windows = { version = "0.101.0", features = [
 # the interface and implement macros expand to paths in this crate
 windows-core = "0.101.0"
 windows-numerics = "0.101.0"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = "s"

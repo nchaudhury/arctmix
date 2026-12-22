@@ -4,17 +4,35 @@ use std::f64::consts::PI;
 pub const RATE: f64 = 96_000.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind { Peak, LowShelf, HighShelf, LowPass, HighPass, Notch }
+pub enum Kind {
+    Peak,
+    LowShelf,
+    HighShelf,
+    LowPass,
+    HighPass,
+    Notch,
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Band { pub on: bool, pub kind: Kind, pub freq: f32, pub gain: f32, pub q: f32 }
+pub struct Band {
+    pub on: bool,
+    pub kind: Kind,
+    pub freq: f32,
+    pub gain: f32,
+    pub q: f32,
+}
 
 /// Normalised coefficients (a0 = 1).
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Coef { b: [f64; 3], a: [f64; 2] }
+pub struct Coef {
+    b: [f64; 3],
+    a: [f64; 2],
+}
 
 impl Band {
-    pub const fn new(kind: Kind, freq: f32, gain: f32, q: f32) -> Self { Self { on: true, kind, freq, gain, q } }
+    pub const fn new(kind: Kind, freq: f32, gain: f32, q: f32) -> Self {
+        Self { on: true, kind, freq, gain, q }
+    }
 
     pub fn coef(&self) -> Coef {
         let amp = 10f64.powf(self.gain as f64 / 40.0);
@@ -24,8 +42,10 @@ impl Band {
         let shelf = |s: f64| {
             let r = 2.0 * amp.sqrt() * alpha;
             let (p, m) = (amp + 1.0, amp - 1.0);
-            ([amp * (p - s * m * cos + r), s * 2.0 * amp * (m - s * p * cos), amp * (p - s * m * cos - r)],
-             [p + s * m * cos + r, -s * 2.0 * (m + s * p * cos), p + s * m * cos - r])
+            (
+                [amp * (p - s * m * cos + r), s * 2.0 * amp * (m - s * p * cos), amp * (p - s * m * cos - r)],
+                [p + s * m * cos + r, -s * 2.0 * (m + s * p * cos), p + s * m * cos - r],
+            )
         };
         let pass = [1.0 + alpha, -2.0 * cos, 1.0 - alpha];
         let (b, a) = match self.kind {
@@ -58,11 +78,16 @@ pub fn tone_bands(tone: [f32; 3]) -> [Band; 3] {
     [Band::new(Kind::Peak, 80.0, tone[0], 0.707), Band::new(Kind::Peak, 2000.0, tone[1], 0.5), Band::new(Kind::Peak, 8000.0, tone[2], 0.707)]
 }
 
-pub fn total_db(coefs: &[Coef], freq: f64) -> f64 { coefs.iter().map(|c| c.db(freq)).sum() }
+pub fn total_db(coefs: &[Coef], freq: f64) -> f64 {
+    coefs.iter().map(|c| c.db(freq)).sum()
+}
 
 /// Stereo filter chain. Swapping coefficients keeps the filter memory, so edits do not click.
 #[derive(Default)]
-pub struct Chain { coefs: Vec<Coef>, state: Vec<[[f64; 2]; 2]> }
+pub struct Chain {
+    coefs: Vec<Coef>,
+    state: Vec<[[f64; 2]; 2]>,
+}
 
 impl Chain {
     pub fn set(&mut self, bands: impl Iterator<Item = Band>) {
@@ -73,7 +98,9 @@ impl Chain {
 
     pub fn run(&mut self, frames: &mut [[f32; 2]]) {
         for (c, state) in self.coefs.iter().zip(&mut self.state) {
-            if *c == (Coef { b: [1.0, 0.0, 0.0], a: [0.0; 2] }) { continue; }
+            if *c == (Coef { b: [1.0, 0.0, 0.0], a: [0.0; 2] }) {
+                continue;
+            }
             for frame in frames.iter_mut() {
                 for (x, z) in frame.iter_mut().zip(state.iter_mut()) {
                     let i = *x as f64;
@@ -84,18 +111,29 @@ impl Chain {
                 }
             }
             // let silence decay to true zero instead of slow denormals
-            for z in state.iter_mut().flatten() { if z.abs() < 1e-20 { *z = 0.0; } }
+            for z in state.iter_mut().flatten() {
+                if z.abs() < 1e-20 {
+                    *z = 0.0;
+                }
+            }
         }
     }
 }
 
 /// Smart volume: pulls loud and quiet passages toward one level. `amount` 0 is off, 1 is strongest.
 #[derive(Default)]
-pub struct Leveler { pub amount: f32, power: f32, gain: f32 }
+pub struct Leveler {
+    pub amount: f32,
+    power: f32,
+    gain: f32,
+}
 
 impl Leveler {
     pub fn run(&mut self, frames: &mut [[f32; 2]]) {
-        if self.amount <= 0.0 { self.gain = 0.0; return; }
+        if self.amount <= 0.0 {
+            self.gain = 0.0;
+            return;
+        }
         for chunk in frames.chunks_mut(96) {
             let p = chunk.iter().map(|f| f[0] * f[0] + f[1] * f[1]).sum::<f32>() / (2 * chunk.len()) as f32;
             // 20 ms up, 400 ms down
@@ -115,22 +153,35 @@ impl Leveler {
 }
 
 /// Look-ahead peak limiter: the user's EQ boosts by 5 dB, so full-scale audio would clip without it.
-pub struct Limiter { delay: Vec<[f32; 2]>, pos: usize, gain: f32, hold: usize, target: f32 }
+pub struct Limiter {
+    delay: Vec<[f32; 2]>,
+    pos: usize,
+    gain: f32,
+    hold: usize,
+    target: f32,
+}
 
 const LOOK: usize = 144; // 1.5 ms at 96 kHz
 const CEILING: f32 = 0.985;
 
 impl Default for Limiter {
-    fn default() -> Self { Self { delay: vec![[0.0; 2]; LOOK], pos: 0, gain: 1.0, hold: 0, target: 1.0 } }
+    fn default() -> Self {
+        Self { delay: vec![[0.0; 2]; LOOK], pos: 0, gain: 1.0, hold: 0, target: 1.0 }
+    }
 }
 
 impl Limiter {
     pub fn run(&mut self, frames: &mut [[f32; 2]]) {
         for f in frames {
             let need = CEILING / f[0].abs().max(f[1].abs()).max(CEILING);
-            if need <= self.target { self.target = need; self.hold = LOOK; }
-            else if self.hold > 0 { self.hold -= 1; }
-            else { self.target += (1.0 - self.target) * 0.0002; }
+            if need <= self.target {
+                self.target = need;
+                self.hold = LOOK;
+            } else if self.hold > 0 {
+                self.hold -= 1;
+            } else {
+                self.target += (1.0 - self.target) * 0.0002;
+            }
             // reaches the target to within 0.1 % inside the look-ahead window
             self.gain += (self.target - self.gain) * if self.target < self.gain { 0.05 } else { 0.001 };
             let out = std::mem::replace(&mut self.delay[self.pos], *f);
@@ -146,9 +197,20 @@ mod tests {
 
     fn user_eq() -> Vec<Band> {
         use Kind::*;
-        [(LowShelf, 100.0, 2.0, 0.5), (Peak, 370.0, 4.0, 1.815), (Peak, 950.0, -3.5, 1.0), (Peak, 1500.0, 2.0, 2.0), (Peak, 2500.0, -2.0, 1.5),
-         (Peak, 4000.0, 2.0, 4.0), (HighShelf, 5300.0, 4.0, 0.5), (Peak, 7350.0, 5.0, 3.5), (Peak, 8500.0, -4.0, 5.0), (Peak, 10800.0, -8.0, 2.0)]
-            .map(|(k, f, g, q)| Band::new(k, f, g, q)).to_vec()
+        [
+            (LowShelf, 100.0, 2.0, 0.5),
+            (Peak, 370.0, 4.0, 1.815),
+            (Peak, 950.0, -3.5, 1.0),
+            (Peak, 1500.0, 2.0, 2.0),
+            (Peak, 2500.0, -2.0, 1.5),
+            (Peak, 4000.0, 2.0, 4.0),
+            (HighShelf, 5300.0, 4.0, 0.5),
+            (Peak, 7350.0, 5.0, 3.5),
+            (Peak, 8500.0, -4.0, 5.0),
+            (Peak, 10800.0, -8.0, 2.0),
+        ]
+        .map(|(k, f, g, q)| Band::new(k, f, g, q))
+        .to_vec()
     }
 
     #[test]
