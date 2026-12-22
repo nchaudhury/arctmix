@@ -585,7 +585,9 @@ impl Ui {
                 let y = top + len * i as f32 / 4.0;
                 g.line(at(x + 52.0, y), at(x + 60.0, y), LINE);
             }
-            g.fill(rect(x + 74.0, top, 4.0, len), 2.0, LINE);
+            // the master is a ceiling: a channel's track ends where its fader has to stop
+            let ceiling = if master || mic { 1.0 } else { self.app.cfg.master };
+            g.fill(rect(x + 74.0, top + (1.0 - ceiling) * len, 4.0, ceiling * len), 2.0, LINE);
             let y = top + (1.0 - v) * len;
             // live level, on a 60 dB scale; the microphone goes straight to programs, so it has none
             if !mic {
@@ -600,7 +602,8 @@ impl Ui {
             g.fill(cap, 5.0, if over { TEXT } else { 0xd2d2d6 });
             g.line(at(x + 68.0, y), at(x + 84.0, y), MUTED);
 
-            g.mid(&format!("{:.0}%", v * 100.0), &g.mono, rect(x, 356.0, 152.0, 24.0), if muted { MUTED } else { TEXT });
+            let max = if ceiling < 1.0 && v >= ceiling { " max" } else { "" };
+            g.mid(&format!("{:.0}%{max}", v * 100.0), &g.mono, rect(x, 356.0, 152.0, 24.0), if muted { MUTED } else { TEXT });
             let r = rect(x + 56.0, 384.0, 40.0, 32.0);
             let over = self.hot(r, mute, Drag::Click);
             g.fill(r, 8.0, if over { LINE } else { RAISED });
@@ -1357,6 +1360,16 @@ mod tests {
             ui.wheel(r.left + 5.0, r.top + 5.0, -15.0 / 120.0);
         }
         assert!((ui.app.cfg.volume[2] - 0.66).abs() < 1e-6, "{}", ui.app.cfg.volume[2]);
+    }
+
+    #[test]
+    fn a_channel_track_ends_where_the_master_stops_the_fader() {
+        let mut ui = demo();
+        ui.app.set_master(0.4);
+        let (w, _, px) = draw(&mut ui);
+        // near the top of the track of strip n, where no knob is
+        let top_of_track = |n: usize| px[252 * w + ((strip(n).left + 76.0) * 1.5) as usize];
+        assert_eq!([top_of_track(0), top_of_track(4), top_of_track(5)], [LINE, CARD, LINE], "master, a channel, the microphone");
     }
 
     #[test]
