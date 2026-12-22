@@ -1,7 +1,7 @@
 # Arctis
 
 A small, fast replacement for SteelSeries Sonar and Engine, for one headset: the **Arctis Nova Pro Wireless**.
-One portable exe under 1 MB, written in Rust. No installer, no account, no background services.
+One portable exe under 1 MB, written in Rust. No installer, no driver, no account, and **nothing from SteelSeries needed**.
 
 ![Mixer](docs/mixer.png)
 ![Equalizer](docs/equalizer.png)
@@ -10,8 +10,8 @@ One portable exe under 1 MB, written in Rust. No installer, no account, no backg
 ## What it does
 
 - **Mixer** for Game, Chat, Media, Aux and Mic, with live levels, mute and ChatMix (the dial on the base station works too)
-- **Move apps** between channels from the list under each fader
-- **Lock volume at 100%**, which undoes changes from volume keys and other programs
+- **Program routing**: every program that makes sound is listed under a channel. Click it to move it, and the choice is remembered. New programs are sorted by name: Discord to Chat, browsers and Spotify to Media, everything else to Game
+- **Lock volume at 100%**, so volume keys and other programs cannot change it
 - **10-point parametric EQ** per channel, plus bass, voice, treble, volume boost and smart volume
 - **Headset settings**: noise cancelling and transparency, sidetone, gain, microphone level, mute light, auto power-off, wireless mode, output, screen and Bluetooth options
 - **Tray icon** that fills with the headset battery, with quick noise cancelling controls
@@ -19,21 +19,23 @@ One portable exe under 1 MB, written in Rust. No installer, no account, no backg
 
 ## What you need
 
-- Windows 10 21H2 or later, 64-bit
+- Windows 10 version 2004 or later, 64-bit
 - An Arctis Nova Pro Wireless base station (USB ID `1038:12E0` or `1038:12E5`)
-- **The Sonar virtual audio devices**, which are installed by SteelSeries GG. This app uses the devices already on your PC and does not contain or download any SteelSeries file. GG itself must not run at the same time
+- One other sound output on the PC that you do not use, such as a digital output or a monitor. Programs play into it while it is muted. You can choose it in Settings
+
+SteelSeries GG is not needed and can be uninstalled. If it is installed, it must not run at the same time.
 
 ## Use it
 
 1. Download `arctis.exe` from [Releases](https://github.com/nchaudhury/arctisProDriver/releases) and run it
-2. If GG is running, press **Close GG**
-3. In Settings, turn on **Start with Windows** and **Replace SteelSeries GG**
+2. In programs that have their own output setting, such as Discord, choose **Default**
+3. In Settings, turn on **Start with Windows**
 
 The exe is not code-signed, so Windows SmartScreen may warn you the first time. Each release lists a SHA-256 checksum and has a build attestation you can check with `gh attestation verify arctis.exe --repo nchaudhury/arctisProDriver`.
 
 Settings live in `%APPDATA%\arctis\config.txt`. To remove the app, turn off **Start with Windows**, quit from the tray, then delete the exe and that folder.
 
-If the app is ever killed instead of closed, the Sonar devices stay silent until you start it, or GG, again.
+When the app closes, or crashes, your sound goes straight to the headset again.
 
 ## Not there yet
 
@@ -41,11 +43,14 @@ If the app is ever killed instead of closed, the Sonar devices stay silent until
 - EQ presets you can name and save, and the headset's built-in hardware EQ
 - Stream output levels, live microphone preview, and the streamer mode of Sonar
 - Screen reader support. Every control works from the keyboard: Tab, arrows, Space
-- A virtual audio driver of its own. That needs a paid certificate and a Microsoft hardware developer account
+- Separate Windows devices per channel, as Sonar has. Those need a kernel driver, which Microsoft signs only for registered organisations. Routing by program does the same job without one
+- Windows' own notification sounds are not heard while the app runs, because they do not belong to a program that can be recorded
 
 ## How it works
 
-Programs play into the virtual devices. The app captures each one, applies the EQ at 96 kHz, mixes, limits the peaks and plays the result to the headset. While it runs it switches off the output of the audio plug-in that ships with those devices, and switches it back on when it quits. The real microphone is opened only while a program is recording.
+The app makes the unused output the Windows default and mutes it. It then records each program separately with Windows' process loopback, the feature OBS uses, applies the channel's EQ at 96 kHz, mixes, limits the peaks and plays the result to the headset. Programs use the headset's microphone directly. Compared with playing straight to the headset this adds about 45 to 60 ms of delay, against about 35 ms for Sonar on the same PC, whose processing sits inside its driver.
+
+A second, tiny copy of the app waits in the background and only puts the Windows sound settings back if the first one crashes. If the headset is off, the base station keeps playing to its line out.
 
 Only headset commands on a fixed list can be sent, because others on the same interface reset the device or start a firmware update.
 

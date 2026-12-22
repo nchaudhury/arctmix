@@ -1,7 +1,7 @@
 //! The window: immediate mode on Direct2D. Every paint also records the clickable areas, so
 //! hit-testing, keyboard focus and drawing can never disagree.
-use crate::app::{App, HEADSET};
-use crate::config::{Eq, MIC, NAMES};
+use crate::app::App;
+use crate::config::{Eq, NAMES};
 use crate::dsp::{Coef, Kind, tone_bands, total_db};
 use crate::hid::{Power, Set, State};
 use windows::Win32::{
@@ -42,6 +42,12 @@ pub enum Act {
     Channel(usize),
     Fader(usize),
     Master,
+    MasterMute,
+    Mic,
+    MicMute,
+    More(usize),
+    Spare,
+    FlatWhenOff,
     Mute(usize),
     ChatMix,
     Lock,
@@ -312,6 +318,9 @@ impl Gfx {
 pub enum After {
     Nothing,
     AppMenu(usize),
+    /// The programs of a channel that do not fit in its strip.
+    MoreMenu(usize),
+    SpareMenu,
 }
 
 impl Ui {
@@ -494,13 +503,15 @@ impl Ui {
     fn notice(&mut self, g: &Gfx, y: f32) -> bool {
         let (text, gg) = if self.app.gg {
             ("SteelSeries GG is running and controls the headset. Close it to use this app", true)
-        } else if self.app.devs.is_none() {
-            ("Waiting for the headset and the Sonar virtual devices", false)
+        } else if !self.app.headset_found() {
+            ("Waiting for the headset's base station", false)
+        } else if self.app.spares.is_empty() {
+            ("No second output found. Programs need one to play into, for example a monitor or the PC's own speakers", false)
         } else {
             return false;
         };
         g.fill(rect(24.0, y, 952.0, 48.0), 10.0, CARD);
-        g.left(text, &g.body, rect(44.0, y, 700.0, 48.0), TEXT);
+        g.left(text, &g.body, rect(44.0, y, 800.0, 48.0), TEXT);
         if gg {
             self.button(g, rect(856.0, y + 8.0, 104.0, 32.0), "Close GG", Act::CloseGg, true);
         }
@@ -512,76 +523,90 @@ impl Ui {
     fn mixer(&mut self, g: &Gfx) {
         const ICONS: [&str; 6] = ["\u{E9E9}", "\u{E7FC}", "\u{E8BD}", "\u{E8D6}", "\u{E71D}", "\u{E720}"];
         for (n, icon) in ICONS.iter().enumerate() {
-            let slot = n.wrapping_sub(1); // 0..=3 channels, 4 mic; the first strip is the master
+            let slot = n.wrapping_sub(1); // 0..=3 are channels; the first strip is the master, the last the microphone
+            let (master, mic) = (n == 0, n == 5);
             let x = 24.0 + n as f32 * 160.0;
             let card = rect(x, 80.0, 152.0, 464.0);
             g.fill(card, 14.0, CARD);
             g.left(icon, &g.icon, rect(x + 16.0, 88.0, 24.0, 40.0), SECOND);
-            g.left(if n == 0 { "Master" } else { NAMES[slot] }, &g.title, rect(x + 44.0, 88.0, 100.0, 40.0), TEXT);
+            g.left(
+                if master {
+                    "Master"
+                } else if mic {
+                    "Mic"
+                } else {
+                    NAMES[slot]
+                },
+                &g.title,
+                rect(x + 44.0, 88.0, 100.0, 40.0),
+                TEXT,
+            );
 
             let (top, len) = (148.0, 196.0);
-            let act = if n == 0 { Act::Master } else { Act::Fader(slot) };
+            let (act, mute, muted) = if master {
+                (Act::Master, Act::MasterMute, self.app.master_muted)
+            } else if mic {
+                (Act::Mic, Act::MicMute, self.app.mic_muted)
+            } else {
+                (Act::Fader(slot), Act::Mute(slot), self.app.cfg.mute[slot])
+            };
             let over = self.hot(rect(x + 44.0, top - 12.0, 64.0, len + 24.0), act, Drag::Up);
             let v = self.value(act).clamp(0.0, 1.0);
-            let muted = if n == 0 { (0..4).all(|c| self.app.mute[c]) } else { self.app.mute[slot] };
             for i in 0..=4 {
                 let y = top + len * i as f32 / 4.0;
                 g.line(at(x + 52.0, y), at(x + 60.0, y), LINE);
             }
             g.fill(rect(x + 74.0, top, 4.0, len), 2.0, LINE);
             let y = top + (1.0 - v) * len;
-            // live level, on a 60 dB scale, up the track
-            let peak = if n == 0 { self.app.peaks[..4].iter().fold(0f32, |m, p| m.max(*p)) } else { self.app.peaks[slot] };
-            let lit = ((20.0 * peak.max(1e-4).log10() + 60.0) / 60.0).clamp(0.0, 1.0) * len;
-            g.fill(rect(x + 92.0, top, 4.0, len), 2.0, RAISED);
-            if lit > 1.0 {
-                g.fill(rect(x + 92.0, top + len - lit, 4.0, lit), 2.0, ACCENT);
+            // live level, on a 60 dB scale; the microphone goes straight to programs, so it has none
+            if !mic {
+                let peak = if master { self.app.peaks.iter().fold(0f32, |m, p| m.max(*p)) } else { self.app.peaks[slot] };
+                let lit = ((20.0 * peak.max(1e-4).log10() + 60.0) / 60.0).clamp(0.0, 1.0) * len;
+                g.fill(rect(x + 92.0, top, 4.0, len), 2.0, RAISED);
+                if lit > 1.0 {
+                    g.fill(rect(x + 92.0, top + len - lit, 4.0, lit), 2.0, ACCENT);
+                }
             }
             let cap = rect(x + 62.0, y - 9.0, 28.0, 18.0);
             g.fill(cap, 5.0, if over { TEXT } else { 0xd2d2d6 });
             g.line(at(x + 68.0, y), at(x + 84.0, y), MUTED);
 
             g.mid(&format!("{:.0}%", v * 100.0), &g.mono, rect(x, 356.0, 152.0, 24.0), if muted { MUTED } else { TEXT });
-            if n > 0 {
-                let r = rect(x + 56.0, 384.0, 40.0, 32.0);
-                let over = self.hot(r, Act::Mute(slot), Drag::Click);
-                g.fill(r, 8.0, if over { LINE } else { RAISED });
-                g.mid(
-                    if slot == MIC {
-                        if muted { "\u{F781}" } else { "\u{E720}" }
-                    } else if muted {
-                        "\u{E74F}"
-                    } else {
-                        "\u{E767}"
-                    },
-                    &g.icon,
-                    r,
-                    if muted { WARN } else { TEXT },
-                );
-            }
+            let r = rect(x + 56.0, 384.0, 40.0, 32.0);
+            let over = self.hot(r, mute, Drag::Click);
+            g.fill(r, 8.0, if over { LINE } else { RAISED });
+            let icon = match (mic, muted) {
+                (true, true) => "\u{F781}",
+                (true, false) => "\u{E720}",
+                (false, true) => "\u{E74F}",
+                (false, false) => "\u{E767}",
+            };
+            g.mid(icon, &g.icon, r, if muted { WARN } else { TEXT });
             g.line(at(x + 16.0, 432.0), at(x + 136.0, 432.0), LINE);
-            match n {
-                0 => {
-                    g.left("Headset volume", &g.small, rect(x + 16.0, 440.0, 120.0, 20.0), MUTED);
-                    g.left(&format!("{:.0}%", self.app.vol[HEADSET] * 100.0), &g.mono, rect(x + 16.0, 460.0, 60.0, 24.0), TEXT);
-                    let label = if self.app.cfg.lock_volume { "Locked at 100%" } else { "Lock at 100%" };
-                    self.button(g, rect(x + 16.0, 496.0, 120.0, 32.0), label, Act::Lock, self.app.cfg.lock_volume);
+            if master {
+                g.left("Volume keys", &g.small, rect(x + 16.0, 440.0, 120.0, 20.0), MUTED);
+                g.left(if self.app.cfg.lock_volume { "Ignored" } else { "Move this fader" }, &g.small, rect(x + 16.0, 460.0, 128.0, 20.0), SECOND);
+                let label = if self.app.cfg.lock_volume { "Locked at 100%" } else { "Lock at 100%" };
+                self.button(g, rect(x + 16.0, 496.0, 120.0, 32.0), label, Act::Lock, self.app.cfg.lock_volume);
+            } else if mic {
+                g.left("Headset microphone", &g.small, rect(x + 16.0, 440.0, 128.0, 20.0), MUTED);
+            } else {
+                let list: Vec<(usize, String)> = self.app.apps.iter().enumerate().filter(|a| a.1.channel == slot).map(|(i, a)| (i, a.name.clone())).collect();
+                if list.is_empty() {
+                    g.left("No programs", &g.small, rect(x + 16.0, 440.0, 120.0, 20.0), MUTED);
                 }
-                5 => g.left(if self.app.peaks[MIC] > 0.0 { "In use" } else { "Not in use" }, &g.small, rect(x + 16.0, 440.0, 120.0, 20.0), MUTED),
-                _ => {
-                    let list: Vec<(usize, String)> =
-                        self.app.apps.iter().enumerate().filter(|a| a.1.device == slot).map(|(i, a)| (i, a.name.clone())).collect();
-                    if list.is_empty() {
-                        g.left("No apps", &g.small, rect(x + 16.0, 440.0, 120.0, 20.0), MUTED);
+                let shown = if list.len() > 3 { 2 } else { list.len() };
+                let mut rows: Vec<(Act, String)> = list.iter().take(shown).map(|(i, name)| (Act::App(*i), name.clone())).collect();
+                if list.len() > shown {
+                    rows.push((Act::More(slot), format!("{} more", list.len() - shown)));
+                }
+                for (row, (act, name)) in rows.into_iter().enumerate() {
+                    let r = rect(x + 8.0, 438.0 + row as f32 * 32.0, 136.0, 28.0);
+                    if self.hot(r, act, Drag::Click) {
+                        g.fill(r, 6.0, RAISED);
                     }
-                    for (row, (i, name)) in list.iter().take(3).enumerate() {
-                        let r = rect(x + 8.0, 438.0 + row as f32 * 32.0, 136.0, 28.0);
-                        if self.hot(r, Act::App(*i), Drag::Click) {
-                            g.fill(r, 6.0, RAISED);
-                        }
-                        g.left(name, &g.small, rect(x + 16.0, r.top, 100.0, 28.0), TEXT);
-                        g.right("\u{E712}", &g.icon, rect(x + 112.0, r.top, 24.0, 28.0), MUTED);
-                    }
+                    g.left(&name, &g.small, rect(x + 16.0, r.top, 96.0, 28.0), TEXT);
+                    g.right("\u{E712}", &g.icon, rect(x + 112.0, r.top, 24.0, 28.0), MUTED);
                 }
             }
         }
@@ -591,13 +616,19 @@ impl Ui {
         g.fill(rect(24.0, 560.0, 952.0, 80.0), 14.0, CARD);
         g.left("ChatMix", &g.title, rect(44.0, 560.0, 100.0, 80.0), TEXT);
         g.right("Game", &g.body, rect(140.0, 560.0, 60.0, 80.0), SECOND);
-        self.slider(g, 224.0, 600.0, 440.0, Act::ChatMix, 0.5);
-        g.left("Chat", &g.body, rect(688.0, 560.0, 60.0, 80.0), SECOND);
-        g.right(if self.app.running() { "Playing to Arctis Nova Pro" } else { "Starting" }, &g.small, rect(760.0, 560.0, 196.0, 80.0), MUTED);
+        self.slider(g, 224.0, 600.0, 400.0, Act::ChatMix, 0.5);
+        g.left("Chat", &g.body, rect(648.0, 560.0, 60.0, 80.0), SECOND);
+        let (line, color) = match self.app.direct.first() {
+            Some(name) => (format!("{name} skips the mixer. Set its output to Default"), WARN),
+            None if !self.app.running() => ("Starting".into(), MUTED),
+            None if self.app.head.power == Power::Off => ("Headset off, playing to line out".into(), MUTED),
+            None => ("Playing to the headset".into(), MUTED),
+        };
+        g.right(&line, &g.small, rect(736.0, 560.0, 220.0, 80.0), color);
     }
 
     fn equalizer(&mut self, g: &Gfx) {
-        self.segments(g, rect(24.0, 88.0, 400.0, 36.0), &NAMES, self.channel, Act::Channel);
+        self.segments(g, rect(24.0, 88.0, 360.0, 36.0), &NAMES, self.channel, Act::Channel);
         let e = self.app.cfg.eq[self.channel].clone();
         self.button(g, rect(716.0, 90.0, 72.0, 32.0), "Flat", Act::Flat, false);
         self.button(g, rect(796.0, 90.0, 120.0, 32.0), "Nova Pro tuning", Act::Tuned, false);
@@ -724,26 +755,44 @@ impl Ui {
     fn settings(&mut self, g: &Gfx) {
         let rows = [
             (Act::Autostart, "Start with Windows", "Opens in the tray when you sign in", self.app.autostart),
-            (Act::ReplaceGg, "Replace SteelSeries GG", "Closes GG whenever this app starts, so only one of them controls the headset", self.app.cfg.replace_gg),
             (
                 Act::Lock,
                 "Lock volume at 100%",
-                "Undoes changes from volume keys and other programs. The faders here and the headset wheel still work",
+                "Volume keys and other programs can no longer change it. The channel faders and the headset wheel still work",
                 self.app.cfg.lock_volume,
             ),
+            (
+                Act::FlatWhenOff,
+                "Skip the EQ while the headset is off",
+                "For speakers on the base station's line out, which need no headphone tuning",
+                self.app.cfg.flat_when_off,
+            ),
+            (
+                Act::ReplaceGg,
+                "Close SteelSeries GG at startup",
+                "Only matters while GG is installed. It would overwrite the headset's settings",
+                self.app.cfg.replace_gg,
+            ),
         ];
-        g.fill(rect(24.0, 80.0, 952.0, 240.0), 14.0, CARD);
+        g.fill(rect(24.0, 80.0, 952.0, 400.0), 14.0, CARD);
         for (i, (act, title, help, on)) in rows.into_iter().enumerate() {
             let y = 80.0 + i as f32 * 80.0;
-            if i > 0 {
-                g.line(at(44.0, y), at(956.0, y), LINE);
-            }
             g.left(title, &g.title, rect(44.0, y + 16.0, 700.0, 24.0), TEXT);
-            g.left(help, &g.small, rect(44.0, y + 42.0, 760.0, 20.0), MUTED);
+            g.left(help, &g.small, rect(44.0, y + 42.0, 800.0, 20.0), MUTED);
             self.switch(g, 916.0, y + 28.0, act, on);
+            g.line(at(44.0, y + 80.0), at(956.0, y + 80.0), LINE);
         }
-        g.left(&format!("Arctis {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 336.0, 400.0, 20.0), MUTED);
-        g.left("Not affiliated with SteelSeries", &g.small, rect(24.0, 356.0, 400.0, 20.0), MUTED);
+        g.left("Programs play into", &g.title, rect(44.0, 416.0, 500.0, 24.0), TEXT);
+        g.left(
+            "Pick an output you do not use. It is muted while this app runs, and the mix goes to the headset",
+            &g.small,
+            rect(44.0, 442.0, 620.0, 20.0),
+            MUTED,
+        );
+        let name = self.app.spare().map_or("None found".to_string(), |d| d.name.clone());
+        self.button(g, rect(676.0, 424.0, 280.0, 32.0), &name, Act::Spare, false);
+        g.left(&format!("Arctis {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 496.0, 400.0, 20.0), MUTED);
+        g.left("Not affiliated with SteelSeries", &g.small, rect(24.0, 516.0, 400.0, 20.0), MUTED);
         self.notice(g, 592.0);
     }
 
@@ -755,8 +804,9 @@ impl Ui {
         let b = &e.bands[self.point];
         let sym = |v: f32| (v + 12.0) / 24.0;
         match act {
-            Act::Fader(c) => self.app.vol[c],
-            Act::Master => self.app.master(),
+            Act::Fader(c) => self.app.cfg.volume[c],
+            Act::Master => self.app.cfg.master,
+            Act::Mic => self.app.mic_volume,
             Act::ChatMix => (self.app.cfg.chatmix + 1.0) / 2.0,
             Act::Freq => log_pos(b.freq, 20.0, 20_000.0),
             Act::Gain => sym(b.gain),
@@ -780,6 +830,7 @@ impl Ui {
         let e = &mut self.app.cfg.eq[ch];
         match act {
             Act::Fader(c) => return self.app.set_volume(c, round_to(p, 0.01)),
+            Act::Mic => return self.app.set_mic_volume(round_to(p, 0.01)),
             Act::Master if self.app.cfg.lock_volume => return,
             Act::Master => return self.app.set_master(round_to(p, 0.01)),
             Act::ChatMix => {
@@ -825,7 +876,22 @@ impl Ui {
                 self.app.toggle_mute(c);
                 return After::Nothing;
             }
+            Act::MasterMute => {
+                self.app.toggle_master_mute();
+                return After::Nothing;
+            }
+            Act::MicMute => {
+                self.app.toggle_mic();
+                return After::Nothing;
+            }
+            Act::FlatWhenOff => {
+                self.app.cfg.flat_when_off ^= true;
+                self.app.apply();
+                return After::Nothing;
+            }
             Act::App(i) => return After::AppMenu(i),
+            Act::More(c) => return After::MoreMenu(c),
+            Act::Spare => return After::SpareMenu,
             Act::Lock => {
                 self.app.toggle_lock();
                 return After::Nothing;
@@ -1005,7 +1071,7 @@ fn kind_name(k: Kind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route;
+    use crate::app::Row;
     use windows::Win32::Graphics::Gdi::*;
 
     fn demo() -> Ui {
@@ -1029,9 +1095,11 @@ mod tests {
             oled_brightness: 5,
             ..Default::default()
         };
-        app.vol = [0.85, 1.0, 0.7, 1.0, 1.0, 1.0];
-        app.peaks = [0.32, 0.06, 0.2, 0.0, 0.0];
-        app.apps = [("Discord", 1), ("Spotify", 2), ("brave", 2)].map(|(n, d)| route::App { pid: 1, name: n.into(), device: d }).to_vec();
+        app.cfg.volume = [0.85, 1.0, 0.7, 1.0];
+        app.peaks = [0.32, 0.06, 0.2, 0.0];
+        app.apps = [("eldenring", 0), ("Discord", 1), ("Spotify", 2), ("brave", 2), ("vlc", 2), ("firefox", 2)]
+            .map(|(n, c)| Row { name: n.into(), channel: c })
+            .to_vec();
         Ui::new(app)
     }
 
@@ -1123,25 +1191,23 @@ mod tests {
         assert_eq!((ui.app.cfg.eq[0].bands[2].freq, ui.app.cfg.eq[0].bands[2].gain), (20_000.0, 12.0));
 
         ui.page = Page::Mixer;
-        ui.app.vol = [0.8, 0.4, 0.8, 0.8, 1.0, 1.0];
         ui.app.set_master(0.4);
-        assert!(
-            (ui.app.vol[0] - 0.4).abs() < 1e-6 && (ui.app.vol[1] - 0.2).abs() < 1e-6 && ui.app.vol[4] == 1.0,
-            "master keeps the balance and leaves the mic alone"
-        );
         draw(&mut ui);
-        let lock = ui.hots.iter().find(|h| h.act == Act::Lock).unwrap().r;
-        ui.down(lock.left + 5.0, lock.top + 5.0);
-        ui.up(lock.left + 5.0, lock.top + 5.0);
-        assert_eq!(ui.app.vol[..2], [1.0, 0.5], "locking lifts the mix to 100 % and keeps the balance");
-        ui.app.outside_change(0, 0.3);
-        assert_eq!(ui.app.vol[0], 1.0, "a volume key must not stick");
-        ui.app.set_volume(1, 0.2);
-        ui.app.outside_change(2, 1.0);
-        assert_eq!(ui.app.vol[1], 0.2, "our own faders still work");
-        ui.app.toggle_lock();
-        ui.app.outside_change(0, 0.3);
-        assert_eq!(ui.app.vol[0], 0.3, "unlocked means unlocked");
+        let press = |ui: &mut Ui, act| {
+            let r = ui.hots.iter().find(|h| h.act == act).unwrap().r;
+            ui.down(r.left + 5.0, r.top + 5.0);
+            ui.up(r.left + 5.0, r.top + 5.0)
+        };
+        press(&mut ui, Act::Lock);
+        assert!(ui.app.cfg.lock_volume && ui.app.cfg.master == 1.0);
+        ui.set_value(Act::Master, 0.3);
+        ui.set_value(Act::Fader(1), 0.2);
+        assert!(ui.app.cfg.master == 1.0 && (ui.app.cfg.volume[1] - 0.2).abs() < 1e-6, "the lock holds the master, not the mixer");
+        press(&mut ui, Act::Lock);
+        ui.set_value(Act::Master, 0.3);
+        assert!((ui.app.cfg.master - 0.3).abs() < 1e-6);
+        assert!(matches!(press(&mut ui, Act::App(1)), After::AppMenu(1)));
+        assert!(matches!(press(&mut ui, Act::More(2)), After::MoreMenu(2)), "programs that do not fit stay reachable");
     }
 
     #[test]

@@ -9,7 +9,6 @@ mod config;
 mod dsp;
 mod hid;
 mod route;
-mod sonar;
 mod tray;
 mod ui;
 
@@ -28,6 +27,7 @@ use windows::core::{HSTRING, Result, w};
 const WM_TRAY: u32 = WM_APP;
 const WM_HEADSET: u32 = WM_APP + 1;
 const WM_OPEN: u32 = WM_APP + 2;
+const WM_SOUND: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02a3; // lives in a module we need nothing else from
 const TICK: usize = 1;
 const METERS: usize = 2;
@@ -56,7 +56,7 @@ fn open(hwnd: HWND) {
         let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
         let _ = SetForegroundWindow(hwnd);
         SetTimer(Some(hwnd), METERS, 50, None);
-        with(|u| u.app.tick(true));
+        with(|u| u.app.tick());
         repaint(hwnd);
     }
 }
@@ -81,14 +81,34 @@ fn menu(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize {
 }
 
 fn after(hwnd: HWND, a: After) {
-    if let After::AppMenu(i) = a {
-        let Some(Some((pid, at, devices))) = with(|u| Some((u.app.apps.get(i)?.pid, u.app.apps[i].device, u.app.devs.as_ref()?.channels.clone()))) else {
-            return;
-        };
-        let names: Vec<(usize, &str, bool)> = (0..4).map(|c| (c + 1, config::NAMES[c], c == at)).collect();
-        let pick = menu(hwnd, &names);
-        if pick > 0 && pick - 1 != at {
-            let _ = route::send_app(pid, &devices[pick - 1]);
+    let numbered = |names: &[String], checked: Option<usize>| {
+        let items: Vec<(usize, &str, bool)> = names.iter().enumerate().map(|(i, n)| (i + 1, n.as_str(), Some(i) == checked)).collect();
+        menu(hwnd, &items).checked_sub(1)
+    };
+    let choose_channel = |name: String, at: usize| {
+        if let Some(c) = numbered(&config::NAMES.map(String::from), Some(at)) {
+            with(|u| u.app.send_app(&name, c));
+        }
+    };
+    match a {
+        After::Nothing => {}
+        After::AppMenu(i) => {
+            if let Some(Some(a)) = with(|u| u.app.apps.get(i).cloned()) {
+                choose_channel(a.name, a.channel);
+            }
+        }
+        After::MoreMenu(c) => {
+            let Some(names) = with(|u| u.app.apps.iter().filter(|a| a.channel == c).skip(2).map(|a| a.name.clone()).collect::<Vec<_>>()) else { return };
+            if let Some(i) = numbered(&names, None) {
+                choose_channel(names[i].clone(), c);
+            }
+        }
+        After::SpareMenu => {
+            let Some((list, now)) = with(|u| (u.app.spares.clone(), u.app.spare().map(|d| d.id.clone()))) else { return };
+            let names: Vec<String> = list.iter().map(|d| d.name.clone()).collect();
+            if let Some(i) = numbered(&names, list.iter().position(|d| Some(&d.id) == now.as_ref())) {
+                with(|u| u.app.use_spare(list[i].id.clone()));
+            }
         }
     }
     repaint(hwnd);
@@ -175,7 +195,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp.0 == TICK => {
                 let show = visible(hwnd);
-                if with(|u| u.app.tick(show) | u.revealed()) == Some(true) && show {
+                if with(|u| u.app.tick() | u.revealed()) == Some(true) && show {
                     repaint(hwnd);
                 }
             }
@@ -205,6 +225,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     SetTimer(Some(hwnd), SETTLE, 1500, None);
                 }
                 return LRESULT(1);
+            }
+            WM_SOUND => {
+                if with(|u| u.app.sync()) == Some(true) && visible(hwnd) {
+                    repaint(hwnd);
+                }
             }
             WM_HEADSET => {
                 if let Some(s) = HEAD.lock().unwrap().take() {
@@ -260,6 +285,16 @@ fn refresh_tray(hwnd: HWND, add: bool) {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, pid] = args.as_slice()
+        && flag == "--guard"
+    {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        route::guard(pid.parse().unwrap_or(0));
+        return Ok(());
+    }
     unsafe {
         let _one = CreateMutexW(None, false, w!(r"Local\arctis-nova-pro-app"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -314,7 +349,7 @@ fn main() -> Result<()> {
             let _ = PostMessageW(Some(h), WM_HEADSET, WPARAM(0), LPARAM(0));
         })
         .ok();
-        UI.set(Some(Ui::new(app::App::new(headset))));
+        UI.set(Some(Ui::new(app::App::new(headset, (hwnd.0 as usize, WM_SOUND)))));
         tray::update(hwnd, &Default::default(), true);
         let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
             dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
@@ -325,8 +360,8 @@ fn main() -> Result<()> {
         let _dev = RegisterDeviceNotificationW(HANDLE(hwnd.0), (&raw const filter).cast(), DEVICE_NOTIFY_WINDOW_HANDLE)?;
         let _power = RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE)?;
         SetTimer(Some(hwnd), TICK, 500, None);
-        with(|u| u.app.tick(false));
-        if !std::env::args().any(|a| a == "--tray") {
+        with(|u| u.app.tick());
+        if !args.iter().any(|a| a == "--tray") {
             open(hwnd);
         }
 

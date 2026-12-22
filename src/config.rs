@@ -1,10 +1,9 @@
 //! Settings, stored as plain `key = value` lines in %APPDATA%\arctis\config.txt.
-use crate::audio::Params;
+use crate::audio::{CHANNELS, Params};
 use crate::dsp::{Band, Kind, tone_bands};
 use std::path::PathBuf;
 
-pub const NAMES: [&str; 5] = ["Game", "Chat", "Media", "Aux", "Mic"];
-pub const MIC: usize = 4;
+pub const NAMES: [&str; CHANNELS] = ["Game", "Chat", "Media", "Aux"];
 const KINDS: [(Kind, &str); 6] = [
     (Kind::Peak, "peak"),
     (Kind::LowShelf, "lowshelf"),
@@ -57,9 +56,22 @@ impl Eq {
     }
 }
 
+pub fn folder() -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("arctis")
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Config {
-    pub eq: [Eq; 5],
+    pub eq: [Eq; CHANNELS],
+    pub volume: [f32; CHANNELS],
+    pub mute: [bool; CHANNELS],
+    pub master: f32,
+    /// Which channel each program plays on, by exe name in lower case.
+    pub routes: Vec<(String, usize)>,
+    /// Device id of the output programs play into; empty picks one.
+    pub spare: String,
+    /// Skip the EQ while the headset is off and the base station plays to its line out.
+    pub flat_when_off: bool,
     /// -1 all game .. 1 all chat.
     pub chatmix: f32,
     pub lock_volume: bool,
@@ -69,13 +81,24 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { eq: [Eq::tuned(2.0), Eq::flat(), Eq::tuned(3.0), Eq::flat(), Eq::flat()], chatmix: 0.0, lock_volume: false, replace_gg: false }
+        Self {
+            eq: [Eq::tuned(2.0), Eq::flat(), Eq::tuned(3.0), Eq::flat()],
+            volume: [1.0; CHANNELS],
+            mute: [false; CHANNELS],
+            master: 1.0,
+            routes: vec![],
+            spare: String::new(),
+            flat_when_off: false,
+            chatmix: 0.0,
+            lock_volume: false,
+            replace_gg: false,
+        }
     }
 }
 
 impl Config {
     pub fn path() -> PathBuf {
-        PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("arctis").join("config.txt")
+        folder().join("config.txt")
     }
     pub fn load() -> Self {
         std::fs::read_to_string(Self::path()).map(|s| Self::parse(&s)).unwrap_or_default()
@@ -90,7 +113,16 @@ impl Config {
     }
 
     fn text(&self) -> String {
-        let mut o = format!("chatmix = {}\nlock_volume = {}\nreplace_gg = {}\n", self.chatmix, self.lock_volume, self.replace_gg);
+        let mut o = format!(
+            "chatmix = {}\nlock_volume = {}\nreplace_gg = {}\nmaster = {}\nspare = {}\nflat_when_off = {}\n",
+            self.chatmix, self.lock_volume, self.replace_gg, self.master, self.spare, self.flat_when_off
+        );
+        for (app, ch) in &self.routes {
+            o += &format!("route.{app} = {}\n", NAMES[*ch].to_lowercase());
+        }
+        for i in 0..CHANNELS {
+            o += &format!("{0}.volume = {1}\n{0}.mute = {2}\n", NAMES[i].to_lowercase(), self.volume[i], self.mute[i]);
+        }
         for (name, e) in NAMES.iter().zip(&self.eq) {
             let n = name.to_lowercase();
             o += &format!("{n}.on = {}\n{n}.tone = {} {} {}\n{n}.boost = {}\n{n}.level = {}\n", e.on, e.tone[0], e.tone[1], e.tone[2], e.boost, e.level);
@@ -107,7 +139,7 @@ impl Config {
         let mut c = Self::default();
         let num = |s: &str, lo: f32, hi: f32| s.trim().parse::<f32>().ok().filter(|x| x.is_finite()).map(|x| x.clamp(lo, hi));
         for line in text.lines() {
-            let Some((key, v)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else { continue };
+            let Some((key, v)) = line.rsplit_once('=').map(|(k, v)| (k.trim(), v.trim())) else { continue };
             match key {
                 "chatmix" => {
                     if let Some(x) = num(v, -1.0, 1.0) {
@@ -116,11 +148,30 @@ impl Config {
                 }
                 "lock_volume" => c.lock_volume = v == "true",
                 "replace_gg" => c.replace_gg = v == "true",
+                "flat_when_off" => c.flat_when_off = v == "true",
+                "spare" => c.spare = v.into(),
+                "master" => {
+                    if let Some(x) = num(v, 0.0, 1.0) {
+                        c.master = x
+                    }
+                }
+                _ if key.starts_with("route.") => {
+                    if let Some(ch) = NAMES.iter().position(|n| n.eq_ignore_ascii_case(v)) {
+                        c.set_route(&key[6..], ch);
+                    }
+                }
                 _ => {
                     let Some((name, field)) = key.split_once('.') else { continue };
-                    let Some(e) = NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)).map(|i| &mut c.eq[i]) else { continue };
+                    let Some(ch) = NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)) else { continue };
+                    let e = &mut c.eq[ch];
                     let parts: Vec<&str> = v.split_whitespace().collect();
                     match (field, parts.as_slice()) {
+                        ("volume", [x]) => {
+                            if let Some(x) = num(x, 0.0, 1.0) {
+                                c.volume[ch] = x
+                            }
+                        }
+                        ("mute", _) => c.mute[ch] = v == "true",
                         ("on", _) => e.on = v == "true",
                         ("boost", [b]) => {
                             if let Some(x) = num(b, 0.0, 12.0) {
@@ -154,16 +205,47 @@ impl Config {
         c
     }
 
-    /// What the audio thread needs for one channel.
-    pub fn params(&self, ch: usize) -> Params {
+    /// What the audio thread needs for one channel. `flat` skips the EQ but not the level controls.
+    pub fn params(&self, ch: usize, flat: bool, muted: bool) -> Params {
         let e = &self.eq[ch];
         let mix = match ch {
             0 => chatmix_gain(self.chatmix),
             1 => chatmix_gain(-self.chatmix),
             _ => 1.0,
         };
-        Params { bands: e.active(), gain: mix * 10f32.powf(e.boost / 20.0), level: e.level }
+        let gain = if muted || self.mute[ch] { 0.0 } else { mix * fader_gain(self.volume[ch]) * fader_gain(self.master) * 10f32.powf(e.boost / 20.0) };
+        Params { bands: if flat { vec![] } else { e.active() }, gain, level: e.level }
     }
+
+    /// The channel a program plays on: the user's choice, else a guess from its name.
+    pub fn route(&self, app: &str) -> usize {
+        const CHAT: [&str; 9] = ["discord", "teams", "ms-teams", "zoom", "slack", "telegram", "whatsapp", "skype", "ts3client"];
+        const MEDIA: [&str; 13] =
+            ["chrome", "msedge", "msedgewebview2", "firefox", "brave", "opera", "vivaldi", "spotify", "vlc", "mpc-hc64", "foobar2000", "itunes", "applemusic"];
+        let app = app.to_lowercase();
+        if let Some(r) = self.routes.iter().find(|r| r.0 == app) {
+            return r.1;
+        }
+        let one_of = |list: &[&str]| list.iter().any(|n| app == *n);
+        if one_of(&CHAT) || app.starts_with("discord") {
+            1
+        } else if one_of(&MEDIA) {
+            2
+        } else {
+            0
+        }
+    }
+
+    pub fn set_route(&mut self, app: &str, ch: usize) {
+        let app = app.to_lowercase();
+        self.routes.retain(|r| r.0 != app);
+        self.routes.push((app, ch));
+    }
+}
+
+/// The curve Windows and Sonar use for volume sliders: half way is about -10.5 dB.
+fn fader_gain(v: f32) -> f32 {
+    v.powf(1.75)
 }
 
 /// Sonar's ChatMix law: only the side the slider moves away from gets quieter.
@@ -186,6 +268,9 @@ mod tests {
         let mut c = Config { chatmix: -0.25, lock_volume: true, replace_gg: true, ..Default::default() };
         c.eq[3].bands[4] = Band { on: false, kind: Kind::Notch, freq: 1234.5, gain: 0.0, q: 7.0 };
         c.eq[1].boost = 3.5;
+        (c.volume[2], c.mute[3], c.master, c.flat_when_off) = (0.4, true, 0.9, true);
+        c.spare = "{0.0.0.00000000}.{abc}".into();
+        c.set_route("My Game = 2.exe", 3);
         assert_eq!(Config::parse(&c.text()), c);
     }
 
@@ -200,11 +285,35 @@ mod tests {
     }
 
     #[test]
+    fn programs_go_where_the_user_put_them() {
+        let mut c = Config::default();
+        assert_eq!(["Discord", "DiscordCanary", "Spotify", "brave", "eldenring"].map(|a| c.route(a)), [1, 1, 2, 2, 0]);
+        c.set_route("Spotify", 3);
+        c.set_route("spotify", 0);
+        assert_eq!((c.route("SPOTIFY"), c.routes.len()), (0, 1));
+    }
+
+    #[test]
+    fn faders_mute_and_flat_mode_reach_the_audio() {
+        let mut c = Config::default();
+        c.volume[0] = 0.5;
+        assert!((20.0 * c.params(0, false, false).gain.log10() + 10.5).abs() < 0.1, "same curve as Windows");
+        assert!(c.params(0, true, false).bands.is_empty() && !c.params(0, false, false).bands.is_empty());
+        assert_eq!(c.params(0, false, true).gain, 0.0);
+        c.mute[2] = true;
+        assert_eq!(c.params(2, false, false).gain, 0.0);
+    }
+
+    #[test]
     fn chatmix_follows_sonar() {
         let mut c = Config { chatmix: 0.5, ..Default::default() };
-        assert!((20.0 * c.params(0).gain.log10() + 9.54).abs() < 0.01 && c.params(1).gain == 1.0 && c.params(2).gain == 1.0);
+        assert!(
+            (20.0 * c.params(0, false, false).gain.log10() + 9.54).abs() < 0.01
+                && c.params(1, false, false).gain == 1.0
+                && c.params(2, false, false).gain == 1.0
+        );
         c.chatmix = -1.0;
-        assert!(c.params(1).gain == 0.0 && c.params(0).gain == 1.0);
+        assert!(c.params(1, false, false).gain == 0.0 && c.params(0, false, false).gain == 1.0);
         assert_eq!((dial_to_chatmix([100, 100]), dial_to_chatmix([50, 100]), dial_to_chatmix([100, 0])), (0.0, 0.5, -1.0));
     }
 }

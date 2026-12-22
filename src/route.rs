@@ -1,56 +1,106 @@
-//! Which app plays where, and the Windows volume of each device.
-use crate::audio::enumerator;
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+//! Windows side of routing: devices, which programs make sound, and the defaults this app borrows.
+use std::path::PathBuf;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY};
+use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::CLSCTX_ALL;
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
+use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::RoGetActivationFactory;
-use windows::core::{HRESULT, HSTRING, IUnknown, Interface, PWSTR, Result, interface};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement, interface};
 
-#[derive(Clone, PartialEq, Debug)]
-pub struct App {
-    pub pid: u32,
-    pub name: String,
-    pub device: usize,
+pub const HEADSET: &str = "Arctis Nova Pro";
+
+pub fn enumerator() -> Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
-/// Apps with an open audio session on any of `devices`, one entry per program and device.
-pub fn apps(devices: &[String]) -> Vec<App> {
-    let mut out: Vec<App> = vec![];
-    for (n, id) in devices.iter().enumerate() {
-        let _ = each_session(id, |s, state| {
-            if state == AudioSessionStateExpired {
-                return;
-            }
-            let pid = unsafe { s.GetProcessId() }.unwrap_or(0);
-            if pid == 0 || pid == std::process::id() {
+#[derive(Clone, PartialEq, Debug)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    /// Windows' form factor: 1 speakers, 3 headphones, 8 S/PDIF, 9 HDMI or DisplayPort.
+    pub form: u32,
+}
+
+/// Active devices.
+pub fn devices(flow: EDataFlow) -> Result<Vec<Device>> {
+    const FORM: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e), pid: 0 };
+    unsafe {
+        let all = enumerator()?.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+        (0..all.GetCount()?)
+            .map(|i| {
+                let d = all.Item(i)?;
+                let props = d.OpenPropertyStore(STGM_READ)?;
+                Ok(Device {
+                    id: take(d.GetId()?),
+                    name: props.GetValue(&PKEY_Device_FriendlyName)?.to_string(),
+                    form: u32::try_from(&props.GetValue(&FORM)?).unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+}
+
+unsafe fn take(s: PWSTR) -> String {
+    unsafe {
+        let r = s.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(s.0 as _));
+        r
+    }
+}
+
+pub fn default_device(flow: EDataFlow) -> Result<String> {
+    unsafe { Ok(take(enumerator()?.GetDefaultAudioEndpoint(flow, eMultimedia)?.GetId()?)) }
+}
+
+/// Outputs that could take the programs' sound, best first: something with nothing plugged in.
+pub fn spare_outputs(all: &[Device]) -> Vec<Device> {
+    let mut v: Vec<Device> = all.iter().filter(|d| !d.name.contains(HEADSET) && !d.name.contains("SteelSeries Sonar")).cloned().collect();
+    v.sort_by_key(|d| match d.form {
+        8 => 0,
+        9 => 1,
+        1 => 3,
+        _ => 2,
+    });
+    v
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Session {
+    pub pid: u32,
+    pub name: String,
+    pub device: String,
+}
+
+/// Programs with an open audio session on any output, this app excluded.
+pub fn sessions(outputs: &[Device]) -> Vec<Session> {
+    let mut out: Vec<Session> = vec![];
+    for d in outputs {
+        let _ = each_session(&d.id, |pid| {
+            if pid == 0 || pid == std::process::id() || out.iter().any(|s| s.pid == pid && s.device == d.id) {
                 return;
             }
             let Some(name) = process_name(pid) else { return };
-            if name.eq_ignore_ascii_case("audiodg") || out.iter().any(|a| a.device == n && a.name == name) {
-                return;
+            if !name.eq_ignore_ascii_case("audiodg") {
+                out.push(Session { pid, name, device: d.id.clone() });
             }
-            out.push(App { pid, name, device: n });
         });
     }
     out
 }
 
-/// True while some program is recording from (or playing to) the device.
-pub fn in_use(device: &str) -> bool {
-    let mut used = false;
-    let _ = each_session(device, |_, state| used |= state == AudioSessionStateActive);
-    used
-}
-
-fn each_session(device: &str, mut f: impl FnMut(&IAudioSessionControl2, AudioSessionState)) -> Result<()> {
+fn each_session(device: &str, mut f: impl FnMut(u32)) -> Result<()> {
     unsafe {
         let m: IAudioSessionManager2 = enumerator()?.GetDevice(&HSTRING::from(device))?.Activate(CLSCTX_ALL, None)?;
         let list = m.GetSessionEnumerator()?;
         for i in 0..list.GetCount()? {
             let s: IAudioSessionControl2 = list.GetSession(i)?.cast()?;
-            f(&s, s.GetState()?);
+            if s.GetState()? != AudioSessionStateExpired {
+                f(s.GetProcessId().unwrap_or(0));
+            }
         }
         Ok(())
     }
@@ -67,12 +117,131 @@ fn process_name(pid: u32) -> Option<String> {
     }
 }
 
+/// Every running process as (id, parent id, exe name in lower case).
+pub fn processes() -> Vec<(u32, u32, String)> {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return vec![] };
+        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut out = vec![];
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            let name: Vec<u16> = e.szExeFile.iter().copied().take_while(|c| *c != 0).collect();
+            out.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&name).to_lowercase()));
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+        out
+    }
+}
+
+/// Recording a process includes its children, so a child of a recorded process must not be recorded again.
+pub fn topmost(pids: &[u32], procs: &[(u32, u32, String)]) -> Vec<u32> {
+    let parent = |p: u32| procs.iter().find(|x| x.0 == p).map(|x| x.1);
+    pids.iter()
+        .copied()
+        .filter(|p| {
+            let mut at = *p;
+            // process ids are reused, so a parent chain can loop: stop after a while
+            for _ in 0..32 {
+                match parent(at) {
+                    Some(up) if up != 0 && up != at => at = up,
+                    _ => return true,
+                }
+                if at == *p {
+                    return true;
+                }
+                if pids.contains(&at) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
 pub fn volume(device: &str) -> Result<IAudioEndpointVolume> {
     unsafe { enumerator()?.GetDevice(&HSTRING::from(device))?.Activate(CLSCTX_ALL, None) }
 }
 
-// Windows' own per-app output setting, the one behind Settings > Volume mixer. It is undocumented;
-// EarTrumpet and SoundSwitch use the same interface.
+/// Posts `msg` to a window as soon as a volume key is pressed or a program opens a sound session.
+#[implement(IAudioEndpointVolumeCallback, IAudioSessionNotification)]
+struct Notify(usize, u32);
+impl Notify_Impl {
+    fn post(&self) -> Result<()> {
+        unsafe { PostMessageW(Some(windows::Win32::Foundation::HWND(self.0 as _)), self.1, Default::default(), Default::default()) }
+    }
+}
+impl IAudioEndpointVolumeCallback_Impl for Notify_Impl {
+    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
+        self.post()
+    }
+}
+impl IAudioSessionNotification_Impl for Notify_Impl {
+    fn OnSessionCreated(&self, _: Ref<IAudioSessionControl>) -> Result<()> {
+        self.post()
+    }
+}
+
+/// Keeps the notifications above registered for one device.
+pub struct Watch {
+    volume: IAudioEndpointVolume,
+    on_volume: IAudioEndpointVolumeCallback,
+    sessions: IAudioSessionManager2,
+    on_session: IAudioSessionNotification,
+}
+impl Watch {
+    pub fn new(device: &str, hwnd: usize, msg: u32) -> Result<Self> {
+        unsafe {
+            let volume = volume(device)?;
+            let on_volume: IAudioEndpointVolumeCallback = Notify(hwnd, msg).into();
+            volume.RegisterControlChangeNotify(&on_volume)?;
+            let sessions: IAudioSessionManager2 = enumerator()?.GetDevice(&HSTRING::from(device))?.Activate(CLSCTX_ALL, None)?;
+            let on_session: IAudioSessionNotification = Notify(hwnd, msg).into();
+            sessions.RegisterSessionNotification(&on_session)?;
+            // Windows only starts sending session notifications after the list was read once
+            sessions.GetSessionEnumerator()?.GetCount()?;
+            Ok(Self { volume, on_volume, sessions, on_session })
+        }
+    }
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.volume.UnregisterControlChangeNotify(&self.on_volume);
+            let _ = self.sessions.UnregisterSessionNotification(&self.on_session);
+        }
+    }
+}
+
+// Two undocumented Windows interfaces, the ones behind the Sound settings page. EarTrumpet and
+// SoundSwitch rely on them too.
+#[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: IUnknown {
+    fn u0(&self) -> HRESULT;
+    fn u1(&self) -> HRESULT;
+    fn u2(&self) -> HRESULT;
+    fn u3(&self) -> HRESULT;
+    fn u4(&self) -> HRESULT;
+    fn u5(&self) -> HRESULT;
+    fn u6(&self) -> HRESULT;
+    fn u7(&self) -> HRESULT;
+    fn u8(&self) -> HRESULT;
+    fn u9(&self) -> HRESULT;
+    fn set_default(&self, device: PCWSTR, role: ERole) -> HRESULT;
+}
+
+/// Makes `device` the default for everything, calls included.
+pub fn set_default(device: &str) -> Result<()> {
+    unsafe {
+        let p: IPolicyConfig = CoCreateInstance(&GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9), None, CLSCTX_ALL)?;
+        let id = HSTRING::from(device);
+        for role in [eConsole, eMultimedia, eCommunications] {
+            p.set_default(PCWSTR(id.as_ptr()), role).ok()?;
+        }
+        Ok(())
+    }
+}
+
 #[interface("ab3d4648-e242-459f-b02f-541c70306324")]
 unsafe trait IPolicyFactory: IUnknown {
     // the first three belong to IInspectable, the rest are not used here
@@ -99,21 +268,158 @@ unsafe trait IPolicyFactory: IUnknown {
     fn u17(&self) -> HRESULT;
     fn u18(&self) -> HRESULT;
     fn set_endpoint(&self, pid: u32, flow: EDataFlow, role: ERole, device: *mut core::ffi::c_void) -> HRESULT;
-    fn get_endpoint(&self, pid: u32, flow: EDataFlow, role: ERole, device: *mut *mut core::ffi::c_void) -> HRESULT;
 }
 
-fn policy() -> Result<IPolicyFactory> {
-    unsafe { RoGetActivationFactory(&HSTRING::from("Windows.Media.Internal.AudioPolicyConfig")) }
+/// Clears a program's own output choice in Windows' volume mixer, so it follows the default again.
+pub fn follow_default(pid: u32) -> Result<()> {
+    unsafe {
+        let p: IPolicyFactory = RoGetActivationFactory(&HSTRING::from("Windows.Media.Internal.AudioPolicyConfig"))?;
+        for role in [eConsole, eMultimedia] {
+            p.set_endpoint(pid, eRender, role, std::ptr::null_mut()).ok()?;
+        }
+        Ok(())
+    }
 }
 
-/// Sends one program's sound to `device`. Windows remembers it for that program.
-pub fn send_app(pid: u32, device: &str) -> Result<()> {
-    let path = HSTRING::from(format!(r"\\?\SWD#MMDEVAPI#{device}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}"));
-    let p = policy()?;
-    for role in [eConsole, eMultimedia] {
+/// What must be put back when the app stops. It is on disk while the app runs, so a crash or a power
+/// cut cannot leave the PC silent: the guard process or the next start reads it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Borrowed {
+    /// The app instance it belongs to.
+    pub owner: u32,
+    pub spare: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub headset: String,
+}
+impl Borrowed {
+    fn path() -> PathBuf {
+        crate::config::folder().join("restore.txt")
+    }
+    pub fn load() -> Option<Self> {
+        Self::parse(&std::fs::read_to_string(Self::path()).ok()?)
+    }
+    fn parse(s: &str) -> Option<Self> {
+        let l: Vec<&str> = s.lines().collect();
+        let [owner, spare, volume, muted, headset] = l[..] else { return None };
+        Some(Self {
+            owner: owner.parse().ok()?,
+            spare: spare.into(),
+            volume: volume.parse().ok().filter(|v| (0.0..=1.0).contains(v))?,
+            muted: muted == "true",
+            headset: headset.into(),
+        })
+    }
+    fn text(&self) -> String {
+        format!("{}\n{}\n{}\n{}\n{}\n", self.owner, self.spare, self.volume, self.muted, self.headset)
+    }
+
+    /// Sends every program to the muted spare output.
+    pub fn begin(spare: &str, headset: &str) -> Result<Self> {
+        // a leftover file holds the real original values; what Windows says now is our own doing
+        if let Some(old) = Self::load() {
+            old.give_back();
+        }
         unsafe {
-            p.set_endpoint(pid, eRender, role, std::mem::transmute_copy(&path)).ok()?;
+            let v = volume(spare)?;
+            let b = Self {
+                owner: std::process::id(),
+                spare: spare.into(),
+                volume: v.GetMasterVolumeLevelScalar()?,
+                muted: v.GetMute()?.as_bool(),
+                headset: headset.into(),
+            };
+            let _ = std::fs::create_dir_all(crate::config::folder());
+            std::fs::write(Self::path(), b.text()).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
+            v.SetMute(true, std::ptr::null())?;
+            if let Err(e) = set_default(spare) {
+                b.give_back();
+                return Err(e);
+            }
+            Ok(b)
         }
     }
-    Ok(())
+
+    /// Programs go straight to the headset again.
+    pub fn give_back(&self) {
+        // leave the default alone if the user has picked another device meanwhile
+        if default_device(eRender).is_ok_and(|d| d == self.spare) {
+            let _ = set_default(&self.headset);
+        }
+        if let Ok(v) = volume(&self.spare) {
+            unsafe {
+                let _ = v.SetMasterVolumeLevelScalar(self.volume, std::ptr::null());
+                let _ = v.SetMute(self.muted, std::ptr::null());
+            }
+        }
+        let _ = std::fs::remove_file(Self::path());
+    }
+}
+
+/// Body of `arctis --guard <pid>`: waits for the app to end, then cleans up if it could not.
+pub fn guard(pid: u32) {
+    unsafe {
+        if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(p, INFINITE);
+            let _ = CloseHandle(p);
+        }
+    }
+    // a newer instance may already be running with its own entry
+    if let Some(b) = Borrowed::load().filter(|b| b.owner == pid) {
+        b.give_back();
+    }
+}
+
+const GG: [&str; 6] =
+    ["steelseriesggez.exe", "steelseriesggclient.exe", "steelseriesgg.exe", "steelseriessonar.exe", "steelseriesengine.exe", "steelseriesprism.exe"];
+
+/// Process ids of SteelSeries GG, supervisor first so it cannot restart the others.
+pub fn gg_processes(procs: &[(u32, u32, String)]) -> Vec<u32> {
+    let mut found: Vec<(usize, u32)> = procs.iter().filter_map(|p| Some((GG.iter().position(|g| *g == p.2)?, p.0))).collect();
+    found.sort();
+    found.into_iter().map(|p| p.1).collect()
+}
+
+/// GG overwrites headset settings while it runs, has no clean exit for outside programs and ignores close requests.
+pub fn close_gg() {
+    for pid in gg_processes(&processes()) {
+        unsafe {
+            if let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(p, 0);
+                let _ = CloseHandle(p);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_child_is_recorded_only_through_its_parent() {
+        let p = |id, up| (id, up, String::new());
+        let procs = [p(4, 0), p(10, 4), p(11, 10), p(12, 11), p(20, 4), p(30, 31), p(31, 30)];
+        assert_eq!(topmost(&[10, 12, 20], &procs), [10, 20]);
+        assert_eq!(topmost(&[12], &procs), [12]);
+        // reused ids can make two processes look like each other's parent
+        assert_eq!(topmost(&[30], &procs), [30]);
+    }
+
+    #[test]
+    fn the_unused_digital_output_is_picked_before_speakers() {
+        let d = |name: &str, form| Device { id: name.into(), name: name.into(), form };
+        let all =
+            [d("Speakers", 1), d("Headphones (Arctis Nova Pro Wireless)", 3), d("SteelSeries Sonar - Gaming", 1), d("Monitor", 9), d("Digital Output", 8)];
+        assert_eq!(spare_outputs(&all).iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Digital Output", "Monitor", "Speakers"]);
+        assert!(spare_outputs(&all[1..3]).is_empty());
+    }
+
+    #[test]
+    fn restore_file_survives_a_round_trip_and_rejects_damage() {
+        let b = Borrowed { owner: 42, spare: "{0.0.0}.{a}".into(), volume: 0.547, muted: false, headset: "{0.0.0}.{b}".into() };
+        assert_eq!(Borrowed::parse(&b.text()), Some(b));
+        assert_eq!(Borrowed::parse("1\nx\n7\ntrue\ny"), None);
+        assert_eq!(Borrowed::parse("x\n"), None);
+    }
 }

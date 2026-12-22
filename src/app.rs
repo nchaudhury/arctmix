@@ -1,211 +1,289 @@
-//! Ties the parts together: owns the settings, the audio graphs and the headset, and keeps them in step.
-use crate::{
-    audio::{Graph, Source},
-    config::{Config, MIC, dial_to_chatmix},
-    hid, route, sonar,
-};
+//! Ties the parts together: owns the settings, the engine and the headset, and keeps them in step.
+use crate::audio::{CHANNELS, Engine};
+use crate::config::{Config, dial_to_chatmix};
+use crate::route::{self, Borrowed, Device, Watch};
+use crate::{hid, route::Session};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{eCapture, eRender};
 use windows::Win32::System::Registry::*;
 use windows::core::{HSTRING, Result, w};
 
-/// Volume slots: the four channels, then the microphone, then the headset itself.
-pub const HEADSET: usize = 5;
+/// One program in the mixer. Several processes of the same program share a row.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Row {
+    pub name: String,
+    pub channel: usize,
+}
+
+/// Everything that exists only while sound runs through the app.
+struct Running {
+    engine: Option<Engine>,
+    _watch: Option<Watch>,
+    spare: IAudioEndpointVolume,
+    borrowed: Borrowed,
+}
+impl Running {
+    fn engine(&self) -> &Engine {
+        self.engine.as_ref().expect("only taken on drop")
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        // stop first, or programs would briefly be heard twice
+        self.engine = None;
+        self.borrowed.give_back();
+    }
+}
 
 pub struct App {
     pub cfg: Config,
     saved: Config,
-    pub devs: Option<sonar::Devices>,
-    vols: Vec<Option<IAudioEndpointVolume>>,
-    pub vol: [f32; 6],
-    pub mute: [bool; 6],
-    /// Volumes this app last set or accepted; the lock puts these back.
-    held: [f32; 6],
-    pub apps: Vec<route::App>,
-    pub peaks: [f32; 5],
+    /// Outputs other than the headset, best first.
+    pub spares: Vec<Device>,
+    outputs: Vec<Device>,
+    headset_id: Option<String>,
+    mic: Option<IAudioEndpointVolume>,
+    pub mic_volume: f32,
+    pub mic_muted: bool,
+    pub master_muted: bool,
+    sessions: Vec<Session>,
+    pub apps: Vec<Row>,
+    /// Programs that chose the headset themselves, so their sound cannot be routed.
+    pub direct: Vec<String>,
+    pub peaks: [f32; CHANNELS],
     pub gg: bool,
     pub autostart: bool,
     pub head: hid::State,
     pub headset: Option<hid::Headset>,
-    main: Option<(Graph, sonar::Takeover)>,
-    mic: Option<Graph>,
+    running: Option<Running>,
+    /// Window and message for device notifications.
+    notify: (usize, u32),
     ticks: u32,
 }
 
 impl App {
-    pub fn new(headset: Option<hid::Headset>) -> Self {
+    pub fn new(headset: Option<hid::Headset>, notify: (usize, u32)) -> Self {
         let cfg = Config::load();
         if cfg.replace_gg {
-            sonar::close_gg();
+            route::close_gg();
         }
+        let mut app = Self::blank(cfg);
+        (app.headset, app.notify, app.autostart) = (headset, notify, autostart(None));
+        app
+    }
+
+    fn blank(cfg: Config) -> Self {
         Self {
             saved: cfg.clone(),
             cfg,
-            devs: None,
-            vols: vec![],
-            vol: [1.0; 6],
-            mute: [false; 6],
-            held: [1.0; 6],
-            apps: vec![],
-            peaks: [0.0; 5],
-            gg: false,
-            autostart: autostart(None),
-            head: Default::default(),
-            headset,
-            main: None,
+            spares: vec![],
+            outputs: vec![],
+            headset_id: None,
             mic: None,
+            mic_volume: 1.0,
+            mic_muted: false,
+            master_muted: false,
+            sessions: vec![],
+            apps: vec![],
+            direct: vec![],
+            peaks: [0.0; CHANNELS],
+            gg: false,
+            autostart: false,
+            head: Default::default(),
+            headset: None,
+            running: None,
+            notify: (0, 0),
             ticks: 0,
         }
     }
 
-    /// No devices and default settings; never saves.
+    /// Default settings and no devices; never saves.
     #[cfg(test)]
     pub fn demo() -> Self {
-        let cfg = Config::default();
-        Self {
-            saved: cfg.clone(),
-            cfg,
-            devs: Some(sonar::Devices { channels: Default::default(), mic_in: None, mic_feed: None, mic_out: None, headphones: String::new() }),
-            vols: vec![],
-            vol: [1.0; 6],
-            mute: [false; 6],
-            held: [1.0; 6],
-            apps: vec![],
-            peaks: [0.0; 5],
-            gg: false,
-            autostart: true,
-            head: Default::default(),
-            headset: None,
-            main: None,
-            mic: None,
-            ticks: 0,
-        }
+        let mut app = Self::blank(Config::default());
+        app.spares = vec![Device { id: "x".into(), name: "Digital Output (Realtek)".into(), form: 8 }];
+        (app.headset_id, app.autostart) = (Some("h".into()), true);
+        app
     }
 
     pub fn running(&self) -> bool {
-        self.main.is_some()
+        self.running.is_some()
+    }
+    pub fn headset_found(&self) -> bool {
+        self.headset_id.is_some()
+    }
+    /// The output programs play into: the user's choice while it exists, else the best guess.
+    pub fn spare(&self) -> Option<&Device> {
+        self.spares.iter().find(|d| d.id == self.cfg.spare).or(self.spares.first())
     }
 
     /// Runs twice a second. Returns true when something visible changed.
-    pub fn tick(&mut self, visible: bool) -> bool {
+    pub fn tick(&mut self) -> bool {
         self.ticks = self.ticks.wrapping_add(1);
-        let before = (self.gg, self.running(), self.vol, self.mute, self.apps.clone(), self.devs.is_some());
+        let before = (self.gg, self.running(), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found());
         if self.ticks % 4 == 1 {
-            self.gg = !sonar::gg_processes().is_empty();
-        }
-        if self.devs.is_none() && self.ticks % 4 == 1 {
-            self.attach();
+            self.gg = !route::gg_processes(&route::processes()).is_empty();
+            if self.headset_id.is_none() || self.spares.is_empty() {
+                self.attach();
+            }
         }
         if self.gg {
-            self.main = None;
-            self.mic = None;
-        } // never play alongside GG
-        if let (Some(d), false) = (&self.devs, self.gg) {
-            if self.main.is_none() {
-                let sources = d.channels.iter().map(|c| Source { device: c.clone(), loopback: true }).collect();
-                let params = (0..4).map(|c| self.cfg.params(c)).collect();
-                // take over only once the graph exists, so a failure leaves the plug-in playing
-                if let Ok(g) = Graph::start(sources, d.headphones.clone(), params)
-                    && let Ok(t) = sonar::Takeover::begin()
-                {
-                    self.main = Some((g, t));
-                }
-                if let Some(h) = &self.headset {
-                    h.set(hid::Set::DialEvents(true));
-                }
-            }
-            // the real microphone opens only while some program listens to the virtual one
-            if let (Some(mic), Some(feed), Some(out)) = (&d.mic_in, &d.mic_feed, &d.mic_out) {
-                let used = route::in_use(out);
-                if used && self.mic.is_none() {
-                    self.mic = Graph::start(vec![Source { device: mic.clone(), loopback: false }], feed.clone(), vec![self.cfg.params(MIC)]).ok();
-                } else if !used {
-                    self.mic = None;
+            self.running = None; // never play alongside GG
+        } else if self.running.is_none()
+            && let (Some(headset), Some(spare)) = (self.headset_id.clone(), self.spare().map(|d| d.id.clone()))
+        {
+            self.running = self.start(headset, spare).ok();
+            self.sessions.clear();
+        }
+        if let Some(m) = &self.mic {
+            unsafe {
+                if let (Ok(v), Ok(q)) = (m.GetMasterVolumeLevelScalar(), m.GetMute()) {
+                    (self.mic_volume, self.mic_muted) = (v, q.as_bool());
                 }
             }
         }
-        for (i, v) in self.vols.iter().enumerate() {
-            if let Some(v) = v {
-                unsafe {
-                    if let (Ok(x), Ok(m)) = (v.GetMasterVolumeLevelScalar(), v.GetMute()) {
-                        (self.vol[i], self.mute[i]) = (x, m.as_bool());
-                    }
-                }
-            }
-        }
-        self.guard();
-        if visible && let Some(d) = &self.devs {
-            self.apps = route::apps(&d.channels);
-        }
+        let changed = self.sync();
         if self.cfg != self.saved && self.cfg.save().is_ok() {
             self.saved = self.cfg.clone();
         }
-        before != (self.gg, self.running(), self.vol, self.mute, self.apps.clone(), self.devs.is_some())
+        changed || before != (self.gg, self.running(), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found())
     }
 
-    /// Volume keys and other programs change the default device, which is one of our channels.
-    fn guard(&mut self) {
-        for i in (0..4).chain([HEADSET]) {
-            if !self.cfg.lock_volume {
-                self.held[i] = self.vol[i];
-            } else if (self.vol[i] - self.held[i]).abs() > 0.004 {
-                self.set_volume(i, self.held[i]);
-            }
+    fn start(&self, headset: String, spare: String) -> Result<Running> {
+        let engine = Engine::start(headset.clone(), self.params())?;
+        let volume = route::volume(&spare)?;
+        let borrowed = Borrowed::begin(&spare, &headset)?;
+        let running = Running { engine: Some(engine), _watch: Watch::new(&spare, self.notify.0, self.notify.1).ok(), spare: volume, borrowed };
+        unsafe { running.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null())? };
+        // puts everything back if this process dies without cleaning up
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).args(["--guard", &std::process::id().to_string()]).spawn();
         }
-    }
-
-    /// Locking raises the mix until its loudest channel is at 100 %, then holds it there.
-    pub fn toggle_lock(&mut self) {
-        self.cfg.lock_volume ^= true;
-        if self.cfg.lock_volume {
-            self.set_master(1.0);
-            self.set_volume(HEADSET, 1.0);
+        if let Some(h) = &self.headset {
+            h.set(hid::Set::DialEvents(true));
         }
+        Ok(running)
     }
 
     fn attach(&mut self) {
-        self.devs = sonar::Devices::find().ok().flatten();
-        self.vols = match &self.devs {
-            Some(d) => d.channels.iter().map(Some).chain([d.mic_in.as_ref(), Some(&d.headphones)]).map(|id| id.and_then(|id| route::volume(id).ok())).collect(),
-            None => vec![],
-        };
-        for (i, v) in self.vols.iter().enumerate() {
-            if let Some(Ok(x)) = v.as_ref().map(|v| unsafe { v.GetMasterVolumeLevelScalar() }) {
-                self.vol[i] = x;
+        self.outputs = route::devices(eRender).unwrap_or_default();
+        self.headset_id = self.outputs.iter().find(|d| d.name.contains(route::HEADSET)).map(|d| d.id.clone());
+        self.spares = route::spare_outputs(&self.outputs);
+        let inputs = route::devices(eCapture).unwrap_or_default();
+        let mic = inputs.iter().find(|d| d.name.contains(route::HEADSET));
+        self.mic = mic.and_then(|d| route::volume(&d.id).ok());
+        // programs use the real microphone; Sonar's virtual one is silent without GG
+        if let (Some(mic), Ok(now)) = (mic, route::default_device(eCapture))
+            && !self.gg
+            && inputs.iter().any(|d| d.id == now && d.name.contains("SteelSeries Sonar"))
+        {
+            let _ = route::set_default(&mic.id);
+        }
+    }
+
+    /// Follows volume keys and new programs. Called twice a second and whenever Windows reports a change.
+    pub fn sync(&mut self) -> bool {
+        let Some(run) = &self.running else { return false };
+        let mut changed = false;
+        unsafe {
+            if let (Ok(v), Ok(muted)) = (run.spare.GetMasterVolumeLevelScalar(), run.spare.GetMute()) {
+                let moved = (v - self.cfg.master).abs() > 0.004;
+                if moved {
+                    if self.cfg.lock_volume {
+                        let _ = run.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null());
+                    } else {
+                        self.cfg.master = v;
+                    }
+                }
+                // the spare output stays muted; a volume key that unmutes it is meant for us
+                if !muted.as_bool() {
+                    let _ = run.spare.SetMute(true, std::ptr::null());
+                    self.master_muted = !moved && !self.master_muted;
+                }
+                if moved || !muted.as_bool() {
+                    run.engine().set(self.params());
+                    changed = true;
+                }
             }
         }
-        if self.cfg.lock_volume {
-            self.set_master(1.0);
+        let now = route::sessions(&self.outputs);
+        if now != self.sessions {
+            // anything pinned to a Sonar device would play past us
+            for s in &now {
+                if self.outputs.iter().any(|d| d.id == s.device && d.name.contains("SteelSeries Sonar")) {
+                    let _ = route::follow_default(s.pid);
+                }
+            }
+            self.sessions = now;
+            changed = true;
         }
+        if changed {
+            self.reroute();
+        }
+        changed
+    }
+
+    /// Rebuilds the program list and tells the engine who plays where.
+    fn reroute(&mut self) {
+        let Some(run) = &self.running else { return };
+        let ours: Vec<&Session> = self.sessions.iter().filter(|s| s.device == run.borrowed.spare).collect();
+        let pids: Vec<u32> = ours.iter().map(|s| s.pid).collect();
+        let top = route::topmost(&pids, &route::processes());
+        run.engine().route(ours.iter().filter(|s| top.contains(&s.pid)).map(|s| (s.pid, self.cfg.route(&s.name))).collect());
+        self.apps.clear();
+        self.direct.clear();
+        for s in &self.sessions {
+            if s.device == run.borrowed.spare {
+                if !self.apps.iter().any(|a| a.name == s.name) {
+                    self.apps.push(Row { name: s.name.clone(), channel: self.cfg.route(&s.name) });
+                }
+            } else if Some(&s.device) == self.headset_id.as_ref() && !self.direct.contains(&s.name) {
+                self.direct.push(s.name.clone());
+            }
+        }
+    }
+
+    pub fn send_app(&mut self, name: &str, channel: usize) {
+        self.cfg.set_route(name, channel);
+        self.reroute();
+    }
+
+    pub fn use_spare(&mut self, id: String) {
+        self.cfg.spare = id;
+        self.running = None; // the next tick starts on the new device
     }
 
     /// After sleep, or when devices come and go: drop everything and find it again on the next tick.
     pub fn reset(&mut self) {
-        (self.main, self.mic, self.devs, self.vols, self.ticks) = (None, None, None, vec![], 0);
+        (self.running, self.headset_id, self.mic, self.ticks) = (None, None, None, 0);
+        (self.outputs, self.spares) = (vec![], vec![]);
         if let Some(h) = &self.headset {
             h.reopen();
         }
     }
 
     pub fn close_gg(&mut self) {
-        sonar::close_gg();
+        route::close_gg();
         self.gg = false;
         self.ticks = 0;
     }
 
-    /// Pushes changed EQ, gain or ChatMix settings to the audio threads.
+    fn params(&self) -> Vec<crate::audio::Params> {
+        // with the headset off the base station plays to its line out, where headphone EQ may not fit
+        let flat = self.cfg.flat_when_off && self.head.present && self.head.power == hid::Power::Off;
+        (0..CHANNELS).map(|c| self.cfg.params(c, flat, self.master_muted)).collect()
+    }
+
+    /// Pushes changed settings to the audio thread.
     pub fn apply(&self) {
-        if let Some((g, _)) = &self.main {
-            g.set((0..4).map(|c| self.cfg.params(c)).collect());
-        }
-        if let Some(g) = &self.mic {
-            g.set(vec![self.cfg.params(MIC)]);
+        if let Some(r) = &self.running {
+            r.engine().set(self.params());
         }
     }
 
     pub fn read_peaks(&mut self) {
-        let fresh = |g: Option<&Graph>, n| g.map_or(vec![0.0; n], Graph::peaks);
-        let now = fresh(self.main.as_ref().map(|m| &m.0), 4).into_iter().chain(fresh(self.mic.as_ref(), 1));
+        let now = self.running.as_ref().map_or([0.0; CHANNELS], |r| r.engine().peaks());
         for (p, n) in self.peaks.iter_mut().zip(now) {
             *p = n.max(*p * 0.82);
             if *p < 0.001 {
@@ -214,32 +292,51 @@ impl App {
         }
     }
 
-    pub fn set_volume(&mut self, slot: usize, v: f32) {
-        let v = v.clamp(0.0, 1.0);
-        (self.vol[slot], self.held[slot]) = (v, v);
-        if let Some(Some(e)) = self.vols.get(slot) {
+    pub fn set_volume(&mut self, ch: usize, v: f32) {
+        self.cfg.volume[ch] = v.clamp(0.0, 1.0);
+        self.apply();
+    }
+    pub fn toggle_mute(&mut self, ch: usize) {
+        self.cfg.mute[ch] ^= true;
+        self.apply();
+    }
+    pub fn set_mic_volume(&mut self, v: f32) {
+        self.mic_volume = v.clamp(0.0, 1.0);
+        if let Some(m) = &self.mic {
             unsafe {
-                let _ = e.SetMasterVolumeLevelScalar(v, std::ptr::null());
+                let _ = m.SetMasterVolumeLevelScalar(self.mic_volume, std::ptr::null());
             }
         }
     }
-    pub fn toggle_mute(&mut self, slot: usize) {
-        self.mute[slot] = !self.mute[slot];
-        if let Some(Some(e)) = self.vols.get(slot) {
+    pub fn toggle_mic(&mut self) {
+        self.mic_muted ^= true;
+        if let Some(m) = &self.mic {
             unsafe {
-                let _ = e.SetMute(self.mute[slot], std::ptr::null());
+                let _ = m.SetMute(self.mic_muted, std::ptr::null());
             }
         }
     }
 
-    /// Master is the loudest channel; moving it scales the four together, as Sonar does.
-    pub fn master(&self) -> f32 {
-        self.vol[..4].iter().fold(0.0, |m, v| m.max(*v))
-    }
+    /// Master is also the Windows volume, so volume keys and this fader always agree.
     pub fn set_master(&mut self, v: f32) {
-        let old = self.master();
-        for i in 0..4 {
-            self.set_volume(i, if old < 0.001 { v } else { self.vol[i] / old * v });
+        self.cfg.master = v.clamp(0.0, 1.0);
+        if let Some(r) = &self.running {
+            unsafe {
+                let _ = r.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null());
+            }
+        }
+        self.apply();
+    }
+    pub fn toggle_master_mute(&mut self) {
+        self.master_muted ^= true;
+        self.apply();
+    }
+    /// Locked, master goes to 100 % and volume keys can no longer move it.
+    pub fn toggle_lock(&mut self) {
+        self.cfg.lock_volume ^= true;
+        if self.cfg.lock_volume {
+            self.master_muted = false;
+            self.set_master(1.0);
         }
     }
 
@@ -247,16 +344,9 @@ impl App {
         // the dial speaks for ChatMix only when it moves
         if self.running() && self.head.present && s.present && s.chatmix != self.head.chatmix {
             self.cfg.chatmix = dial_to_chatmix(s.chatmix);
-            self.apply();
         }
         self.head = s;
-    }
-
-    /// Stands in for a change made outside the app.
-    #[cfg(test)]
-    pub fn outside_change(&mut self, slot: usize, v: f32) {
-        self.vol[slot] = v;
-        self.guard();
+        self.apply();
     }
 
     pub fn set_autostart(&mut self, on: bool) {
@@ -284,8 +374,8 @@ fn autostart(change: Option<bool>) -> bool {
             let name = w!("Arctis");
             let on = change.unwrap_or(RegQueryValueExW(k, name, None, None, None, None) == ERROR_SUCCESS);
             let done = if on {
-                let cmd: Vec<u16> =
-                    HSTRING::from(format!("\"{}\" --tray", std::env::current_exe().unwrap_or_default().display())).iter().copied().chain([0]).collect();
+                let cmd = HSTRING::from(format!("\"{}\" --tray", std::env::current_exe().unwrap_or_default().display()));
+                let cmd: Vec<u16> = cmd.iter().copied().chain([0]).collect();
                 RegSetValueExW(k, name, None, REG_SZ, Some(std::slice::from_raw_parts(cmd.as_ptr().cast(), cmd.len() * 2)))
             } else {
                 let _ = RegDeleteValueW(k, name);
