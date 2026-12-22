@@ -12,7 +12,7 @@ use windows::core::Result;
 
 /// Below Program Files, where only an administrator can swap the file that Windows' audio engine loads.
 pub fn folder() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or(r"C:\Program Files".into())).join("Arctis")
+    PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or(r"C:\Program Files".into())).join("ArctMix")
 }
 /// Ends in a version: a changed layout needs a new name.
 pub fn path() -> PathBuf {
