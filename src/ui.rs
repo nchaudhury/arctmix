@@ -1123,6 +1123,9 @@ impl Ui {
             return After::Nothing;
         }
         let Some(h) = now.map(|i| stops[i]) else { return After::Nothing };
+        if let Act::Point(i) = h.act {
+            self.point = i; // the wheel may have picked another one since
+        }
         let step = if matches!(h.act, Act::FieldSlide(_)) { 1.0 / 9.0 } else { 0.02 };
         let (dx, dy) = match key {
             0x25 => (-1.0, 0.0),
@@ -1369,6 +1372,21 @@ mod tests {
         ui.set_value(Act::Gain, 1.0);
         let now = ui.app.cfg.eq[0].bands[2];
         assert!((now.freq - 2000.0).abs() < 5.0 && now.gain == b.gain, "{now:?}");
+    }
+
+    #[test]
+    fn arrows_move_the_point_that_has_the_focus_ring() {
+        let mut ui = demo();
+        ui.page = Page::Equalizer;
+        draw(&mut ui);
+        while ui.focus != Some(Act::Point(0)) {
+            ui.key(9, false);
+        }
+        let before = ui.app.cfg.eq[0].bands;
+        ui.wheel(graph_x(before[4].freq), graph_y(before[4].gain), 1.0);
+        ui.key(0x26, false);
+        let now = ui.app.cfg.eq[0].bands;
+        assert!(now[0].gain > before[0].gain && now[4].gain == before[4].gain);
     }
 
     #[test]
