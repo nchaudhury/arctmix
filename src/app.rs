@@ -1,6 +1,6 @@
 //! Ties the parts together: owns the settings, the engine and the headset, and keeps them in step.
 use crate::audio::{CHANNELS, Engine};
-use crate::config::{Config, dial_to_chatmix};
+use crate::config::{Config, dial_moved};
 use crate::route::{self, Borrowed, Device, Watch};
 use crate::{hid, route::Session};
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -127,7 +127,7 @@ impl App {
     /// Runs twice a second. Returns true when something visible changed.
     pub fn tick(&mut self) -> bool {
         self.ticks = self.ticks.wrapping_add(1);
-        let before = (self.gg, self.running(), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found());
+        let before = self.shown();
         if self.ticks % 4 == 1 {
             self.gg = !route::gg_processes(&route::processes()).is_empty();
             if self.headset_id.is_none() || self.spares.is_empty() {
@@ -136,13 +136,8 @@ impl App {
         }
         if self.gg {
             self.running = None; // never play alongside GG
-        } else if self.running.is_none()
-            && let (Some(headset), Some(spare)) = (self.headset_id.clone(), self.spare().map(|d| d.id.clone()))
-        {
-            self.running = self.start(headset, spare).ok();
-            self.sessions.clear();
-            self.routes.clear();
         }
+        self.resume();
         if let Some(m) = &self.mic {
             unsafe {
                 if let (Ok(v), Ok(q)) = (m.GetMasterVolumeLevelScalar(), m.GetMute()) {
@@ -161,7 +156,34 @@ impl App {
         if self.cfg != self.saved && self.cfg.save().is_ok() {
             self.saved = self.cfg.clone();
         }
-        changed || before != (self.gg, self.running(), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found())
+        changed || before != self.shown()
+    }
+
+    /// What the pages show that only a tick can notice changing.
+    fn shown(&self) -> impl PartialEq + use<> {
+        let delay = self.delay().map(|(ms, exclusive)| (ms.round() as u32, exclusive));
+        (self.gg, self.running(), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found(), delay)
+    }
+
+    /// Starts the sound if it is off and everything it needs is there.
+    fn resume(&mut self) {
+        if !self.gg
+            && self.running.is_none()
+            && let (Some(headset), Some(spare)) = (self.headset_id.clone(), self.spare().map(|d| d.id.clone()))
+        {
+            self.running = self.start(headset, spare).ok();
+            self.sessions.clear();
+            self.routes.clear();
+        }
+    }
+
+    /// Starts again at once after a setting changed: waiting for the next tick leaves up to half a second unmixed.
+    fn restart(&mut self) {
+        if self.running() {
+            self.running = None; // the old engine stops and gives the devices back before the new one borrows them
+            self.resume();
+            self.sync();
+        }
     }
 
     fn start(&mut self, headset: String, spare: String) -> Result<Running> {
@@ -169,7 +191,7 @@ impl App {
         let volume = route::volume(&spare)?;
         let borrowed = Borrowed::begin(&spare, &headset)?;
         let running = Running { engine: Some(engine), _watch: Watch::new(&spare, self.notify.0, self.notify.1).ok(), spare: volume, borrowed };
-        unsafe { running.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null())? };
+        unsafe { running.spare.SetMasterVolumeLevelScalar(self.cfg.master, &route::OURS)? };
         let guarded = self.guard.as_mut().is_some_and(|g| matches!(g.try_wait(), Ok(None)));
         if !guarded && let Ok(exe) = std::env::current_exe() {
             self.guard = std::process::Command::new(exe).args(["--guard", &std::process::id().to_string()]).spawn().ok();
@@ -180,7 +202,7 @@ impl App {
         Ok(running)
     }
 
-    fn attach(&mut self) {
+    pub fn attach(&mut self) {
         self.outputs = route::devices(eRender).unwrap_or_default();
         self.headset_id = self.outputs.iter().find(|d| d.name.contains(route::HEADSET)).map(|d| d.id.clone());
         self.spares = route::spare_outputs(&self.outputs);
@@ -205,14 +227,14 @@ impl App {
                 let moved = (v - self.cfg.master).abs() > 0.004;
                 if moved {
                     if self.cfg.lock_volume {
-                        let _ = run.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null());
+                        let _ = run.spare.SetMasterVolumeLevelScalar(self.cfg.master, &route::OURS);
                     } else {
                         self.cfg.set_master(v);
                     }
                 }
                 // the spare output stays muted; a volume key that unmutes it is meant for us
                 if !muted.as_bool() {
-                    let _ = run.spare.SetMute(true, std::ptr::null());
+                    let _ = run.spare.SetMute(true, &route::OURS);
                     self.master_muted = !moved && !self.master_muted;
                 }
                 if moved || !muted.as_bool() {
@@ -276,12 +298,16 @@ impl App {
     }
     pub fn toggle_exclusive(&mut self) {
         self.cfg.exclusive ^= true;
-        self.running = None; // the next tick starts in the other mode
+        self.restart();
     }
 
     pub fn use_spare(&mut self, id: String) {
+        // choosing the output already in use must not interrupt the sound
+        let same = self.running.as_ref().is_some_and(|r| r.borrowed.spare == id);
         self.cfg.spare = id;
-        self.running = None; // the next tick starts on the new device
+        if !same {
+            self.restart();
+        }
     }
 
     /// After sleep, or when devices come and go: drop everything and find it again on the next tick.
@@ -290,6 +316,14 @@ impl App {
         (self.outputs, self.spares) = (vec![], vec![]);
         if let Some(h) = &self.headset {
             h.reopen();
+        }
+    }
+
+    /// After a USB device came or went. Mice and pads do that all day, so only a change of outputs restarts anything.
+    pub fn devices_changed(&mut self, outputs: Vec<Device>) {
+        // a base station that was replugged within the wait brings back the same outputs, but not its connection
+        if outputs != self.outputs || !self.head.present {
+            self.reset();
         }
     }
 
@@ -352,7 +386,7 @@ impl App {
         self.cfg.set_master(v);
         if let Some(r) = &self.running {
             unsafe {
-                let _ = r.spare.SetMasterVolumeLevelScalar(self.cfg.master, std::ptr::null());
+                let _ = r.spare.SetMasterVolumeLevelScalar(self.cfg.master, &route::OURS);
             }
         }
         self.apply();
@@ -373,8 +407,10 @@ impl App {
 
     pub fn head_changed(&mut self, s: hid::State) {
         // the dial speaks for ChatMix only when it moves
-        if self.running() && self.head.present && s.present && s.chatmix != self.head.chatmix {
-            self.cfg.chatmix = dial_to_chatmix(s.chatmix);
+        if self.running()
+            && let Some(v) = dial_moved(self.head.chatmix, s.chatmix)
+        {
+            self.cfg.chatmix = v;
         }
         self.head = s;
         self.apply();
@@ -418,4 +454,20 @@ fn autostart(change: Option<bool>) -> bool {
         }
     };
     run().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_mouse_leaves_the_sound_alone() {
+        let mut app = App::demo();
+        app.outputs = app.spares.clone();
+        app.head.present = true;
+        app.devices_changed(app.spares.clone());
+        assert!(app.headset_found(), "nothing to hear changed");
+        app.devices_changed(vec![]);
+        assert!(!app.headset_found(), "a changed output list starts over");
+    }
 }

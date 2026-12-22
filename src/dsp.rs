@@ -22,6 +22,12 @@ pub struct Band {
     pub q: f32,
 }
 
+impl Kind {
+    pub fn has_gain(self) -> bool {
+        !matches!(self, Self::LowPass | Self::HighPass | Self::Notch)
+    }
+}
+
 /// Normalised coefficients (a0 = 1).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Coef {
@@ -99,6 +105,7 @@ impl Chain {
     pub fn run(&mut self, frames: &mut [[f32; 2]]) {
         for (c, state) in self.coefs.iter().zip(&mut self.state) {
             if *c == (Coef { b: [1.0, 0.0, 0.0], a: [0.0; 2] }) {
+                *state = Default::default(); // or old memory would come back when the filter does
                 continue;
             }
             for frame in frames.iter_mut() {
