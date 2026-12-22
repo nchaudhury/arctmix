@@ -75,8 +75,6 @@ pub struct App {
     /// The installer is at work.
     pub installing: bool,
     pub install_failed: bool,
-    /// Volume keys do nothing on the headset's own output, so the app must catch them.
-    pub wants_keys: bool,
     /// Puts everything back if this process dies without cleaning up. One lasts for the whole life of the app.
     guard: Option<std::process::Child>,
     /// Window and message for device notifications.
@@ -121,7 +119,6 @@ impl App {
             plugin: Installed::No,
             installing: false,
             install_failed: false,
-            wants_keys: false,
             guard: None,
             notify: (0, 0),
             ticks: 0,
@@ -173,7 +170,6 @@ impl App {
             (self.running, self.direct_sound) = (None, None); // never play alongside GG
         }
         self.resume();
-        self.wants_keys = self.direct_sound() && route::default_device(eRender).ok() == self.headset_id;
         if let Some(m) = &self.mic {
             unsafe {
                 if let (Ok(v), Ok(q)) = (m.GetMasterVolumeLevelScalar(), m.GetMute()) {
@@ -309,12 +305,26 @@ impl App {
         false
     }
 
-    /// A volume key, caught because it has no effect on the headset's own output. `steps` is 0 for the mute key.
+    /// Whether the app must catch the volume keys. They do nothing on the headset's own output, and at 100 % they
+    /// cannot raise the spare output any further, though the channels may still have room.
+    pub fn wants_keys(&self) -> bool {
+        let output = match &self.running {
+            Some(r) if self.cfg.master == 1.0 => Some(&r.borrowed.spare),
+            _ => self.headset_id.as_ref().filter(|_| self.direct_sound()),
+        };
+        output.is_some() && route::default_device(eRender).ok().as_ref() == output
+    }
+
+    /// A caught volume key. `steps` is 0 for the mute key.
     pub fn volume_key(&mut self, steps: i32) {
         if steps == 0 {
             self.toggle_master_mute();
         } else if !self.cfg.lock_volume {
             self.master_muted = false;
+            if steps > 0 && self.cfg.master == 1.0 {
+                // counted in whole percents, so a channel ends on exactly 100 %
+                self.cfg.volume = self.cfg.volume.map(|v| ((v * 100.0).round() + 2.0).min(100.0) / 100.0);
+            }
             self.set_master(((self.cfg.master * 50.0).round() + steps as f32) / 50.0); // Windows' own step
         }
     }
@@ -579,6 +589,24 @@ mod tests {
         app.toggle_lock();
         app.volume_key(-1);
         assert_eq!(app.cfg.master, 1.0);
+    }
+
+    #[test]
+    fn volume_up_at_full_master_raises_the_channels() {
+        let mut app = App::demo();
+        (app.cfg.master, app.cfg.volume, app.mic_volume) = (0.98, [0.33, 0.97, 0.98, 0.0], 0.5);
+        app.volume_key(1);
+        assert_eq!((app.cfg.master, app.cfg.volume), (1.0, [0.33, 0.97, 0.98, 0.0]), "reaching 100% only moves the master");
+        app.volume_key(1);
+        assert_eq!(app.cfg.volume, [0.35, 0.99, 1.0, 0.02]);
+        for _ in 0..49 {
+            app.volume_key(1);
+        }
+        assert_eq!((app.cfg.volume, app.mic_volume), ([1.0; CHANNELS], 0.5));
+        app.toggle_lock();
+        app.set_volume(0, 0.5);
+        app.volume_key(1);
+        assert_eq!(app.cfg.volume[0], 0.5, "locked");
     }
 
     #[test]
