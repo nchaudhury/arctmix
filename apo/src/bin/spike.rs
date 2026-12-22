@@ -21,7 +21,10 @@ fn main() -> Result<()> { unsafe {
             let mut set = |fmt: u128, pid: u32, v: &PROPVARIANT| { let k = PROPERTYKEY { fmtid: GUID::from_u128(fmt), pid }; println!("  {pid}: {:?}", p.set_property(PCWSTR(id.0), true.into(), &k, v)); };
             let w = HSTRING::from("{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"); let modes = InitPropVariantFromStringVector(Some(&[PCWSTR(w.as_ptr())]))?;
             const FX: u128 = 0xd04e05a6_594b_4fb6_a80d_01af5eed7d1d; const MODES: u128 = 0xd3993a3f_99c2_4402_b5ec_a92a0367664b;
-            set(FX, 0, &PROPVARIANT::from("{00000000-0000-0000-0000-000000000000}")); set(FX, 5, &PROPVARIANT::from(a[2].as_str())); set(MODES, 5, &modes);
+            let zero = HSTRING::from("{00000000-0000-0000-0000-000000000000}"); let clsid = HSTRING::from(a[2].as_str());
+            // a borrowed VT_LPWSTR: From<&str> would make a BSTR, which Windows stores as binary
+            let text = |h: &HSTRING| { let mut v = std::mem::ManuallyDrop::new(PROPVARIANT::default()); let i = &mut *v.Anonymous.Anonymous; i.vt = windows::Win32::System::Variant::VT_LPWSTR; i.Anonymous.pwszVal = PWSTR(h.as_ptr() as *mut _); v };
+            set(FX, 0, &text(&zero)); set(FX, 5, &text(&clsid)); set(MODES, 5, &modes);
             println!("{}", id.to_string().unwrap().rsplit('.').next().unwrap()); }
         _ => {}
     } Ok(()) }}
