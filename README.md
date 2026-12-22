@@ -1,4 +1,4 @@
-# Arctis
+# Arct\*Mix
 
 A small, fast replacement for SteelSeries Sonar and Engine, for one headset: the **Arctis Nova Pro Wireless**.
 One portable exe under 1 MB, written in Rust. No installer, no driver, no account, and **nothing from SteelSeries needed**.
@@ -28,13 +28,13 @@ SteelSeries GG is not needed and can be uninstalled. If it is installed, it must
 
 ## Use it
 
-1. Download `arctis.exe` from [Releases](https://github.com/nchaudhury/arctisProDriver/releases) and run it
+1. Download `arctmix.exe` from [Releases](https://github.com/nchaudhury/arctisProDriver/releases) and run it
 2. In programs that have their own output setting, such as Discord, choose **Default**
 3. In Settings, turn on **Start with Windows**
 
-The exe is not code-signed, so Windows SmartScreen may warn you the first time. Each release lists a SHA-256 checksum and has a build attestation you can check with `gh attestation verify arctis.exe --repo nchaudhury/arctisProDriver`.
+The exe is not code-signed, so Windows SmartScreen may warn you the first time. Each release lists a SHA-256 checksum and has a build attestation you can check with `gh attestation verify arctmix.exe --repo nchaudhury/arctisProDriver`.
 
-Settings live in `%APPDATA%\arctis\config.txt`. To remove the app, turn off **Start with Windows**, quit from the tray, then delete the exe and that folder.
+Settings live in `%APPDATA%\arctmix\config.txt`. To remove the app, turn off **Start with Windows**, quit from the tray, then delete the exe and that folder.
 
 When the app closes, or crashes, your sound goes straight to the headset again.
 
@@ -51,6 +51,10 @@ When the app closes, or crashes, your sound goes straight to the headset again.
 
 The app makes the unused output the Windows default and mutes it. It then records each program separately with Windows' process loopback, the feature OBS uses, applies the channel's EQ at 96 kHz, mixes, limits the peaks and plays the result to the headset. Programs use the headset's microphone directly. For the shortest delay it uses the headset in Windows' exclusive mode with 3 ms buffers, skipping Windows' mixer. Sound reaches the headset about 23 ms after Windows hands it over; Settings shows the measured value. If another program holds the headset, the app shares it instead.
 
+### Without added delay: the audio plug-in
+
+Settings can install an audio plug-in (`apo/`). Windows' audio engine then runs the EQ and volume of each program itself, in place, and programs play straight to the headset. Installing needs admin rights once and restarts Windows' sound services. It changes no Windows protection setting, and *Remove plug-in* puts everything back. If Windows does not run the plug-in, the app mixes the sound itself as described above. Programs that use the headset exclusively or ask for unprocessed sound skip the EQ.
+
 A second, tiny copy of the app waits in the background and only puts the Windows sound settings back if the first one crashes. If the headset is off, the base station keeps playing to its line out.
 
 Only headset commands on a fixed list can be sent, because others on the same interface reset the device or start a firmware update.
@@ -59,6 +63,7 @@ Only headset commands on a fixed list can be sent, because others on the same in
 
 ```
 cargo test
+cargo build --release --manifest-path apo/Cargo.toml   # the plug-in, which goes into the exe
 cargo build --release
 ```
 

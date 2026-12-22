@@ -1,14 +1,18 @@
 #![windows_subsystem = "windows"]
 // a misspelt or unimported message constant in a `match` would silently catch everything
 #![deny(unreachable_patterns, non_snake_case, unused_variables)]
-// Sonar's filters use Q 0.707, not the square root of one half
+// the filters use Q 0.707, not the square root of one half
 #![allow(clippy::approx_constant)]
 mod app;
 mod audio;
 mod config;
 mod dsp;
 mod hid;
+#[allow(dead_code)] // half of it is for the plug-in
+mod link;
+mod plugin;
 mod route;
+mod setup;
 mod tray;
 mod ui;
 
@@ -29,12 +33,13 @@ const WM_TRAY: u32 = WM_APP;
 const WM_HEADSET: u32 = WM_APP + 1;
 const WM_OPEN: u32 = WM_APP + 2;
 const WM_SOUND: u32 = WM_APP + 3;
+const WM_PLUGIN: u32 = WM_APP + 4;
 const WM_MOUSELEAVE: u32 = 0x02a3; // lives in a module we need nothing else from
 const TICK: usize = 1;
 const METERS: usize = 2;
 const SETTLE: usize = 3;
 const DEVICES: usize = 4;
-const TITLE: windows::core::PCWSTR = w!("Arctis");
+const TITLE: windows::core::PCWSTR = w!("Arct*Mix");
 
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
 static HEAD: Mutex<Option<hid::State>> = Mutex::new(None);
@@ -48,6 +53,25 @@ fn repaint(hwnd: HWND) {
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
+}
+/// Catches the volume keys while they would do nothing: hotkey 0 is down, 1 mute, 2 up.
+/// Runs on every tick: a key that another program holds is tried again until it is free. Also runs on news
+/// from Windows, so that a held volume-up key carries on once the spare output is at 100 %.
+fn volume_keys(hwnd: HWND) {
+    thread_local!(static CAUGHT: std::cell::Cell<[bool; 3]> = const { std::cell::Cell::new([false; 3]) });
+    let Some(want) = with(|u| u.app.wants_keys()) else { return };
+    let mut caught = CAUGHT.get();
+    for (id, key) in [VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP].into_iter().enumerate() {
+        unsafe {
+            if want && !caught[id] {
+                caught[id] = RegisterHotKey(Some(hwnd), id as i32, HOT_KEY_MODIFIERS(0), key.0 as u32).is_ok();
+            } else if !want && caught[id] {
+                let _ = UnregisterHotKey(Some(hwnd), id as i32);
+                caught[id] = false;
+            }
+        }
+    }
+    CAUGHT.set(caught);
 }
 fn visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
@@ -117,6 +141,22 @@ fn after(hwnd: HWND, a: After) {
                 choose_channel(names[i].clone(), c);
             }
         }
+        After::Plugin => {
+            let args = with(|u| {
+                let id = u.app.headset_id()?.to_string();
+                (!std::mem::replace(&mut u.app.installing, true))
+                    .then(|| if u.app.plugin == setup::Installed::Yes { "--plugin-remove".into() } else { format!("--plugin-install {id}") })
+            });
+            if let Some(Some(args)) = args {
+                let window = hwnd.0 as usize;
+                // the question for admin rights may stay open for long
+                std::thread::spawn(move || {
+                    // saying no to the question is not a failure
+                    let failed = setup::elevated(&args).is_err_and(|e| e.code() != ERROR_CANCELLED.to_hresult());
+                    unsafe { PostMessageW(Some(HWND(window as _)), WM_PLUGIN, WPARAM(failed as usize), LPARAM(0)) }
+                });
+            }
+        }
         After::SpareMenu => {
             let Some((list, now)) = with(|u| {
                 u.app.attach(); // outputs plugged in or removed since the last look
@@ -134,7 +174,7 @@ fn after(hwnd: HWND, a: After) {
 }
 
 fn tray_menu(hwnd: HWND) {
-    let Some((anc, present, lock)) = with(|u| (u.app.head.anc as usize, u.app.head.present && !u.app.gg, u.app.cfg.lock_volume)) else { return };
+    let Some((anc, present, lock)) = with(|u| (u.app.head.anc as usize, u.app.head.present && !u.app.rival, u.app.cfg.lock_volume)) else { return };
     let mut items = vec![(1, "Open", false), (0, "", false)];
     if present {
         items.extend([(10, "Noise cancelling off", anc == 0), (11, "Transparency", anc == 1), (12, "Noise cancelling on", anc == 2), (0, "", false)]);
@@ -221,12 +261,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if with(|u| u.app.tick() | u.revealed() | u.expired()) == Some(true) && show {
                     repaint(hwnd);
                 }
+                volume_keys(hwnd);
             }
             WM_TIMER if wp.0 == METERS => {
                 if with(|u| {
-                    let old = u.app.peaks;
+                    let old = (u.app.peaks, u.app.mic_peak);
                     u.app.read_peaks();
-                    u.page == Page::Mixer && old != u.app.peaks
+                    u.app.read_mic(u.page == Page::Mixer && visible(hwnd));
+                    u.page == Page::Mixer && old != (u.app.peaks, u.app.mic_peak)
                 }) == Some(true)
                 {
                     repaint(hwnd);
@@ -257,6 +299,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if with(|u| u.app.sync()) == Some(true) && visible(hwnd) {
                     repaint(hwnd);
                 }
+                volume_keys(hwnd);
+            }
+            WM_PLUGIN => {
+                with(|u| u.app.plugin_changed(wp.0 != 0));
+                volume_keys(hwnd);
+                repaint(hwnd);
+            }
+            WM_HOTKEY => {
+                with(|u| u.app.volume_key(wp.0 as i32 - 1));
+                if visible(hwnd) {
+                    repaint(hwnd);
+                }
             }
             WM_HEADSET => {
                 if let Some(s) = HEAD.lock().unwrap().take() {
@@ -284,7 +338,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_CLOSE => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 let _ = KillTimer(Some(hwnd), METERS);
-                with(|u| u.drop_gfx());
+                with(|u| {
+                    u.app.read_mic(false);
+                    u.drop_gfx()
+                });
             }
             WM_QUERYENDSESSION => return LRESULT(1),
             WM_ENDSESSION => {
@@ -313,6 +370,11 @@ fn refresh_tray(hwnd: HWND, add: bool) {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--plugin-install", output] => return setup::install(output),
+        ["--plugin-remove"] => return setup::remove(),
+        _ => {}
+    }
     if let [flag, pid] = args.as_slice()
         && flag == "--guard"
     {
@@ -323,9 +385,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     unsafe {
-        let _one = CreateMutexW(None, false, w!(r"Local\arctis-nova-pro-app"))?;
+        let _one = CreateMutexW(None, false, w!(r"Local\arctmix-app"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(h) = FindWindowW(w!("arctis"), None) {
+            if let Ok(h) = FindWindowW(w!("arctmix"), None) {
                 let _ = PostMessageW(Some(h), WM_OPEN, WPARAM(0), LPARAM(0));
             }
             return Ok(());
@@ -338,7 +400,7 @@ fn main() -> Result<()> {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(proc),
             hInstance: inst,
-            lpszClassName: w!("arctis"),
+            lpszClassName: w!("arctmix"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hIcon: icon,
             ..Default::default()
@@ -353,7 +415,7 @@ fn main() -> Result<()> {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&raw mut area).cast()), Default::default())?;
         let hwnd = CreateWindowExW(
             Default::default(),
-            w!("arctis"),
+            w!("arctmix"),
             TITLE,
             style,
             (area.left + area.right - w) / 2,

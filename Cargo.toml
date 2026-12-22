@@ -1,10 +1,10 @@
 [package]
-name = "arctis"
+name = "arctmix"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/nchaudhury/arctisProDriver"
-description = "Small mixer, EQ and headset control for the Arctis Nova Pro Wireless"
+description = "Small mixer, EQ and headset control for a wireless headset"
 
 [dependencies]
 windows = { version = "0.101.0", features = [
@@ -18,6 +18,7 @@ windows = { version = "0.101.0", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Devices_Properties",
@@ -28,9 +29,11 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",
