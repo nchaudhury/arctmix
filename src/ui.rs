@@ -957,7 +957,7 @@ impl Ui {
             Act::Master => return self.app.set_master(round_to(p, 0.01)),
             Act::ChatMix => {
                 let v = p * 2.0 - 1.0;
-                self.app.cfg.chatmix = if v.abs() < 0.03 { 0.0 } else { round_to(v, 0.01) }
+                return self.app.set_chatmix(if v.abs() < 0.03 { 0.0 } else { round_to(v, 0.01) });
             }
             Act::Freq => e.bands[pt].freq = log_val(p, 20.0, 20_000.0).round(),
             Act::Gain if !e.bands[pt].kind.has_gain() => return,

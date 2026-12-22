@@ -267,10 +267,11 @@ pub fn dial_to_chatmix([game, chat]: [u8; 2]) -> f32 {
     (chat as f32 - game as f32) / 100.0
 }
 
-/// The ChatMix a turn of the dial asks for. 0, 0 is a position not read yet (one side is always 100),
-/// so the first reading after a connect does not replace the saved setting.
-pub fn dial_moved(was: [u8; 2], now: [u8; 2]) -> Option<f32> {
-    (was != [0, 0] && now != [0, 0] && was != now).then(|| dial_to_chatmix(now))
+/// The other way round. The base station has 12 steps per side and rounds down to the next one, so each
+/// step is sent as the smallest number that still lands on it.
+pub fn chatmix_to_dial(v: f32) -> [u8; 2] {
+    let side = |away: f32| 100 - (100 * (away.clamp(0.0, 1.0) * 12.0).round() as u32 / 12) as u8;
+    [side(v), side(-v)]
 }
 
 #[cfg(test)]
@@ -362,7 +363,6 @@ mod tests {
         c.chatmix = -1.0;
         assert!(c.params(1, false, false).gain == 0.0 && c.params(0, false, false).gain == 1.0);
         assert_eq!((dial_to_chatmix([100, 100]), dial_to_chatmix([50, 100]), dial_to_chatmix([100, 0])), (0.0, 0.5, -1.0));
-        assert_eq!((dial_moved([0, 0], [100, 100]), dial_moved([100, 100], [0, 0]), dial_moved([100, 100], [100, 100])), (None, None, None));
-        assert_eq!(dial_moved([100, 100], [50, 100]), Some(0.5));
+        assert_eq!([0.0, 0.5, -1.0, 0.09, 0.02].map(chatmix_to_dial), [[100, 100], [50, 100], [100, 0], [92, 100], [100, 100]]);
     }
 }
