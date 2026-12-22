@@ -62,7 +62,7 @@ pub struct App {
     /// Programs that chose the headset themselves, so their sound cannot be routed.
     pub direct: Vec<String>,
     pub peaks: [f32; CHANNELS],
-    pub gg: bool,
+    pub rival: bool,
     pub autostart: bool,
     pub head: hid::State,
     pub headset: Option<hid::Headset>,
@@ -87,8 +87,8 @@ pub struct App {
 impl App {
     pub fn new(headset: Option<hid::Headset>, notify: (usize, u32)) -> Self {
         let cfg = Config::load();
-        if cfg.replace_gg {
-            route::close_gg();
+        if cfg.close_rival {
+            route::close_rival();
         }
         let mut app = Self::blank(cfg);
         (app.headset, app.notify, app.autostart) = (headset, notify, autostart(None));
@@ -111,7 +111,7 @@ impl App {
             apps: vec![],
             direct: vec![],
             peaks: [0.0; CHANNELS],
-            gg: false,
+            rival: false,
             autostart: false,
             head: Default::default(),
             headset: None,
@@ -132,7 +132,7 @@ impl App {
     #[cfg(test)]
     pub fn demo() -> Self {
         let mut app = Self::blank(Config::default());
-        app.spares = vec![Device { id: "x".into(), name: "Digital Output (Realtek)".into(), form: 8 }];
+        app.spares = vec![Device { id: "x".into(), name: "Digital Output (Realtek)".into(), form: 8, headset: false }];
         (app.headset_id, app.autostart) = (Some("h".into()), true);
         app
     }
@@ -160,7 +160,7 @@ impl App {
         self.ticks = self.ticks.wrapping_add(1);
         let before = self.shown();
         if self.ticks % 4 == 1 {
-            self.gg = !route::gg_processes(&route::processes()).is_empty();
+            self.rival = !route::rival_processes(&route::processes()).is_empty();
             if self.headset_id.is_none() || self.spares.is_empty() {
                 self.attach();
             }
@@ -169,8 +169,8 @@ impl App {
                 self.direct_sound = None; // removed, or a Windows update put its own effect back
             }
         }
-        if self.gg {
-            (self.running, self.direct_sound) = (None, None); // never play alongside GG
+        if self.rival {
+            (self.running, self.direct_sound) = (None, None); // never play alongside it
         }
         self.resume();
         self.wants_keys = self.direct_sound() && route::default_device(eRender).ok() == self.headset_id;
@@ -182,8 +182,8 @@ impl App {
             }
         }
         let changed = self.sync();
-        // for bug reports: set ARCTIS_LOG to a file to follow the delay
-        if let (Some(path), Some((ms, exclusive))) = (std::env::var_os("ARCTIS_LOG"), self.delay()) {
+        // for bug reports: set ARCTMIX_LOG to a file to follow the delay
+        if let (Some(path), Some((ms, exclusive))) = (std::env::var_os("ARCTMIX_LOG"), self.delay()) {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
                 let _ = writeln!(f, "{ms:.1} ms, {}", if exclusive { "exclusive" } else { "shared" });
@@ -199,7 +199,7 @@ impl App {
     fn shown(&self) -> impl PartialEq + use<> {
         let delay = self.delay().map(|(ms, exclusive)| (ms.round() as u32, exclusive));
         (
-            (self.gg, self.running(), self.direct_sound(), self.plugin, self.installing),
+            (self.rival, self.running(), self.direct_sound(), self.plugin, self.installing),
             self.cfg.master,
             self.master_muted,
             self.mic_volume,
@@ -211,7 +211,7 @@ impl App {
 
     /// Starts the sound if it is off and everything it needs is there.
     fn resume(&mut self) {
-        if self.gg || self.running() || self.installing {
+        if self.rival || self.running() || self.installing {
             return;
         }
         if self.plugin == Installed::Yes
@@ -269,15 +269,15 @@ impl App {
 
     pub fn attach(&mut self) {
         self.outputs = route::devices(eRender).unwrap_or_default();
-        self.headset_id = self.outputs.iter().find(|d| d.name.contains(route::HEADSET)).map(|d| d.id.clone());
+        self.headset_id = self.outputs.iter().find(|d| d.headset).map(|d| d.id.clone());
         self.spares = route::spare_outputs(&self.outputs);
         let inputs = route::devices(eCapture).unwrap_or_default();
-        let mic = inputs.iter().find(|d| d.name.contains(route::HEADSET));
+        let mic = inputs.iter().find(|d| d.headset);
         self.mic = mic.and_then(|d| route::volume(&d.id).ok());
-        // programs use the real microphone; Sonar's virtual one is silent without GG
+        // programs use the real microphone; the other software's virtual one is silent without it
         if let (Some(mic), Ok(now)) = (mic, route::default_device(eCapture))
-            && !self.gg
-            && inputs.iter().any(|d| d.id == now && d.name.contains("SteelSeries Sonar"))
+            && !self.rival
+            && inputs.iter().any(|d| d.id == now && d.name.contains(route::RIVAL_DEVICE))
         {
             let _ = route::set_default(&mic.id);
         }
@@ -327,9 +327,9 @@ impl App {
         let mut changed = self.follow_volume();
         let now = route::sessions(&self.outputs);
         if now != self.sessions {
-            // anything pinned to a Sonar device would play past us
+            // anything pinned to one of its virtual devices would play past us
             for s in &now {
-                if self.outputs.iter().any(|d| d.id == s.device && d.name.contains("SteelSeries Sonar")) {
+                if self.outputs.iter().any(|d| d.id == s.device && d.name.contains(route::RIVAL_DEVICE)) {
                     let _ = route::follow_default(s.pid);
                 }
             }
@@ -426,9 +426,9 @@ impl App {
         }
     }
 
-    pub fn close_gg(&mut self) {
-        route::close_gg();
-        self.gg = false;
+    pub fn close_rival(&mut self) {
+        route::close_rival();
+        self.rival = false;
         self.ticks = 0;
     }
 
@@ -544,7 +544,7 @@ fn autostart(change: Option<bool>) -> bool {
         unsafe {
             let mut k = HKEY::default();
             RegCreateKeyW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), &mut k).ok()?;
-            let name = w!("Arctis");
+            let name = w!("Arct*Mix");
             let on = change.unwrap_or(RegQueryValueExW(k, name, None, None, None, None) == ERROR_SUCCESS);
             let done = if on {
                 let cmd = HSTRING::from(format!("\"{}\" --tray", std::env::current_exe().unwrap_or_default().display()));

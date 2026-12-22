@@ -1,4 +1,4 @@
-# Arctis
+# Arct\*Mix
 
 A small, fast replacement for SteelSeries Sonar and Engine, for one headset: the **Arctis Nova Pro Wireless**.
 One portable exe under 1 MB, written in Rust. No installer, no driver, no account, and **nothing from SteelSeries needed**.
@@ -28,13 +28,13 @@ SteelSeries GG is not needed and can be uninstalled. If it is installed, it must
 
 ## Use it
 
-1. Download `arctis.exe` from [Releases](https://github.com/nchaudhury/arctisProDriver/releases) and run it
+1. Download `arctmix.exe` from [Releases](https://github.com/nchaudhury/arctisProDriver/releases) and run it
 2. In programs that have their own output setting, such as Discord, choose **Default**
 3. In Settings, turn on **Start with Windows**
 
-The exe is not code-signed, so Windows SmartScreen may warn you the first time. Each release lists a SHA-256 checksum and has a build attestation you can check with `gh attestation verify arctis.exe --repo nchaudhury/arctisProDriver`.
+The exe is not code-signed, so Windows SmartScreen may warn you the first time. Each release lists a SHA-256 checksum and has a build attestation you can check with `gh attestation verify arctmix.exe --repo nchaudhury/arctisProDriver`.
 
-Settings live in `%APPDATA%\arctis\config.txt`. To remove the app, turn off **Start with Windows**, quit from the tray, then delete the exe and that folder.
+Settings live in `%APPDATA%\arctmix\config.txt`. To remove the app, turn off **Start with Windows**, quit from the tray, then delete the exe and that folder.
 
 When the app closes, or crashes, your sound goes straight to the headset again.
 

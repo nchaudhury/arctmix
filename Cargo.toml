@@ -1,10 +1,10 @@
 [package]
-name = "arctis"
+name = "arctmix"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/nchaudhury/arctisProDriver"
-description = "Small mixer, EQ and headset control for the Arctis Nova Pro Wireless"
+description = "Small mixer, EQ and headset control for a wireless headset"
 
 [dependencies]
 windows = { version = "0.101.0", features = [
