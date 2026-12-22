@@ -10,9 +10,9 @@ One portable exe under 1 MB, written in Rust. No installer, no driver, no accoun
 ## What it does
 
 - **Mixer** for Game, Chat, Media, Aux and Mic, with live levels, mute and ChatMix (the dial on the base station works too)
-- **Program routing**: every program that makes sound is listed under a channel. Drag it to another channel, or click it to pick one, and the choice is remembered. New programs are sorted by name: Discord to Chat, browsers and Spotify to Media, everything else to Game
+- **Program routing**: every program that makes sound is listed under a channel. Drag it to another channel, or click it to pick one, and the choice is remembered. A full channel keeps the rest behind "more", which you click. New programs are sorted by name: Discord to Chat, browsers and Spotify to Media, everything else to Game
 - **Master as a ceiling**: turning it down takes louder channels down with it; turning it up leaves them where they are
-- **Lock volume at 100%**: sets every fader to 100%, and volume keys and other programs cannot change it
+- **Lock volume at 100%**: sets the master and all channels to 100%, and volume keys and other programs cannot change it
 - **10-point parametric EQ** per channel, plus bass, voice, treble, volume boost and smart volume
 - **Headset settings**: noise cancelling and transparency, sidetone, gain, microphone level, mute light, auto power-off, wireless mode, output, screen and Bluetooth options
 - **Tray icon** that fills with the headset battery, with quick noise cancelling controls

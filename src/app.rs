@@ -260,6 +260,10 @@ impl App {
 
     pub fn send_app(&mut self, name: &str, channel: usize) {
         self.cfg.set_route(name, channel);
+        // the full rebuild below only happens while sound runs
+        for a in &mut self.apps {
+            a.channel = self.cfg.route(&a.name);
+        }
         self.reroute();
     }
 
@@ -354,7 +358,7 @@ impl App {
         self.master_muted ^= true;
         self.apply();
     }
-    /// Locked, every fader goes to 100 % and volume keys can no longer move the master.
+    /// Locked, the master and all channels go to 100 % and volume keys can no longer move the master.
     pub fn toggle_lock(&mut self) {
         self.cfg.lock_volume ^= true;
         if self.cfg.lock_volume {

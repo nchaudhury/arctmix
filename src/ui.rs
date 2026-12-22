@@ -795,7 +795,7 @@ impl Ui {
             (
                 Act::Lock,
                 "Lock volume at 100%",
-                "Sets every fader to 100%. Volume keys and other programs can no longer change it; the channel faders still work",
+                "Sets the master and all channels to 100%. Volume keys and other programs can no longer change it; the channel faders still work",
                 self.app.cfg.lock_volume,
             ),
             (
@@ -1024,13 +1024,17 @@ impl Ui {
     }
     pub fn up(&mut self, x: f32, y: f32) -> After {
         let held = self.held.take();
-        if let Some(Carry { app, at: Some(_), .. }) = self.carry.take() {
+        let carry = self.carry.take();
+        if let Some(Carry { app, at: Some(_), .. }) = carry {
             if let Some(c) = channel_at(x, y).filter(|c| *c != self.app.cfg.route(&app)) {
                 self.app.send_app(&app, c);
             }
             return After::Nothing;
         }
         match held {
+            Some(Hot { r, act: Act::App(_), .. }) if inside(&r, x, y) => {
+                carry.and_then(|c| self.app.apps.iter().position(|a| a.name == c.app)).map_or(After::Nothing, After::AppMenu)
+            }
             Some(h) if h.drag == Drag::Click && inside(&h.r, x, y) => self.click(h.act),
             _ => After::Nothing,
         }
@@ -1281,6 +1285,11 @@ mod tests {
         draw(&mut ui);
         let r = ui.hots.iter().find(|h| h.act == Act::App(1)).unwrap().r;
         let (x, y) = (r.left + 20.0, r.top + 10.0);
+        ui.down(x, y);
+        ui.moved(x + 2.0, y);
+        ui.app.apps.swap(0, 1);
+        assert!(matches!(ui.up(x + 2.0, y), After::AppMenu(0)), "a shaky click opens the menu of the program that was pressed");
+        ui.app.apps.swap(0, 1);
         let mut drop_at = |to: (f32, f32), escape: bool| {
             ui.down(x, y);
             ui.moved(to.0, to.1);
@@ -1295,9 +1304,7 @@ mod tests {
         assert_eq!(drop_at(mid(3), true), 1, "Escape cancels");
         assert_eq!([drop_at(mid(0), false), drop_at(mid(5), false), drop_at((500.0, 620.0), false)], [1; 3], "only channels take programs");
         assert_eq!(drop_at(mid(3), false), 2);
-        ui.down(x, y);
-        ui.moved(x + 2.0, y);
-        assert!(matches!(ui.up(x + 2.0, y), After::AppMenu(1)), "a shaky click still opens the menu");
+        assert_eq!(ui.app.apps.iter().find(|a| a.name == "Discord").unwrap().channel, 2, "the row moves even while no sound runs");
     }
 
     #[test]
