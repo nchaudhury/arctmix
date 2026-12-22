@@ -10,3 +10,4 @@
 # this PC has no MSVC build tools: local linker setup
 /.local
 /.cargo
+/arctis.exe
