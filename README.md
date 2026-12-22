@@ -32,9 +32,9 @@ SteelSeries GG is not needed and can be uninstalled. If it is installed, it must
 2. In programs that have their own output setting, such as Discord, choose **Default**
 3. In Settings, turn on **Start with Windows**
 
-The exe is not code-signed, so Windows SmartScreen may warn you the first time. Each release lists a SHA-256 checksum and has a build attestation you can check with `gh attestation verify arctmix.exe --repo nchaudhury/arctisProDriver`.
+The exe is not code-signed, so Windows SmartScreen may warn you the first time. Each release lists a SHA-256 checksum. Releases built while this repository is public also have a build attestation, which you can check with `gh attestation verify arctmix.exe --repo nchaudhury/arctisProDriver`.
 
-Settings live in `%APPDATA%\arctmix\config.txt`. To remove the app, turn off **Start with Windows**, quit from the tray, then delete the exe and that folder.
+Settings live in `%APPDATA%\arctmix\config.txt`. To remove the app, first press **Remove plug-in** in Settings if you installed the audio plug-in, because deleting the exe leaves it in Windows. Then turn off **Start with Windows**, quit from the tray, and delete the exe and that folder.
 
 When the app closes, or crashes, your sound goes straight to the headset again.
 
