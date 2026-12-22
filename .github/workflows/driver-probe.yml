@@ -1,7 +1,7 @@
 name: driver-probe
 on:
   push:
-    branches: [driver]
+    branches: [driver, apo]
 permissions:
   contents: read
 env:
@@ -47,3 +47,41 @@ jobs:
           .\devcon.exe install $inf.FullName $id
           Start-Sleep 8
           Get-PnpDevice -Class MEDIA, AudioEndpoint -ErrorAction SilentlyContinue | Format-Table Class, Status, Problem, FriendlyName -AutoSize
+
+  apo:
+    needs: build
+    if: github.ref == 'refs/heads/apo'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo build --release --manifest-path apo/Cargo.toml
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: driver
+          path: drv
+      - shell: pwsh
+        run: |
+          $cert = (Get-AuthenticodeSignature drv\SimpleAudioSample.sys).SignerCertificate
+          Export-Certificate -Cert $cert -FilePath t.cer | Out-Null
+          Import-Certificate t.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          Import-Certificate t.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+          drv\devcon.exe install drv\SimpleAudioSample.inf ROOT\SimpleAudioSample | Select-Object -Last 1
+          Start-Sleep 6
+          mkdir C:\arctis-apo | Out-Null; icacls C:\arctis-apo /grant 'Everyone:(OI)(CI)F' | Out-Null
+          Copy-Item apo\target\release\arctis_apo.dll, apo\target\release\spike.exe C:\arctis-apo
+          $id = '{6F1D2C0A-5B1E-4A7E-9C55-2F1F8A7D3E01}'
+          $k = "HKLM:\SOFTWARE\Classes\CLSID\$id\InprocServer32"; New-Item $k -Force | Out-Null
+          Set-ItemProperty $k '(default)' 'C:\arctis-apo\arctis_apo.dll'; Set-ItemProperty $k ThreadingModel Both
+          $k = "HKLM:\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\$id"; New-Item $k -Force | Out-Null
+          Set-ItemProperty $k FriendlyName 'Arctis spike'; Set-ItemProperty $k Copyright 'MIT'
+          foreach ($p in @{MajorVersion=1;MinorVersion=0;Flags=15;MinInputConnections=1;MaxInputConnections=1;MinOutputConnections=1;MaxOutputConnections=1;MaxInstances=-1;NumAPOInterfaces=1}.GetEnumerator()) { New-ItemProperty $k -Name $p.Key -Value $p.Value -PropertyType DWord -Force | Out-Null }
+          Set-ItemProperty $k APOInterface0 '{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}'
+          $s = 'C:\arctis-apo\spike.exe'
+          function Show($t) { "==== $t"; if (Test-Path C:\arctis-apo\log.txt) { Get-Content C:\arctis-apo\log.txt; Remove-Item C:\arctis-apo\log.txt -Force } else { '  the plug-in was never loaded' } }
+          function Two { $a = Start-Process $s 'tone 500 0.10 5' -PassThru -NoNewWindow; $b = Start-Process $s 'tone 1200 0.03 5' -PassThru -NoNewWindow; Start-Sleep 2; & $s sessions; Wait-Process -Id $a.Id, $b.Id }
+          "#### before"; Two
+          "#### plug-in set, Windows setting untouched"; & $s setfx $id; Restart-Service Audiosrv -Force; Start-Sleep 2; Two; Show 'log'
+          "#### DisableProtectedAudioDG = 1"; New-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio' -Name DisableProtectedAudioDG -Value 1 -PropertyType DWord -Force | Out-Null
+          Restart-Service Audiosrv -Force; Start-Sleep 2; Two; Show 'log'

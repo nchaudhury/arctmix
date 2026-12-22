@@ -11,3 +11,5 @@
 /.local
 /.cargo
 /arctis.exe
+/target
+/apo/target
