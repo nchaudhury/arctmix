@@ -11,6 +11,7 @@ mod hid;
 #[allow(dead_code)] // half of it is for the plug-in
 mod link;
 mod plugin;
+mod preset;
 mod route;
 mod setup;
 mod spectrum;
@@ -26,8 +27,8 @@ use windows::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
     Media::Audio::eRender,
-    System::{Com::*, LibraryLoader::GetModuleHandleW, Power::*, Threading::*},
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    System::{Com::*, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Power::*, Threading::*},
+    UI::{Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
 use windows::core::{HSTRING, Result, w};
 
@@ -143,6 +144,7 @@ fn after(hwnd: HWND, a: After) {
                 choose_channel(names[i].clone(), c);
             }
         }
+        After::Presets => preset_menu(hwnd, place),
         After::Plugin => {
             let args = with(|u| {
                 let id = u.app.headset_id()?.to_string();
@@ -161,6 +163,114 @@ fn after(hwnd: HWND, a: After) {
         }
     }
     repaint(hwnd);
+}
+
+// ---- the equalizer as text ----
+
+const CF_UNICODETEXT: u32 = 13;
+
+fn copy_eq(hwnd: HWND) {
+    let Some(text) = with(|u| preset::text(u.eq())) else { return };
+    // Windows' own programs expect these line ends
+    let wide: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain([0]).collect();
+    let done = unsafe {
+        OpenClipboard(Some(hwnd)).is_ok() && {
+            let put = || -> Result<()> {
+                EmptyClipboard()?;
+                let m = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)?;
+                let p = GlobalLock(m);
+                if p.is_null() {
+                    return Err(windows::core::Error::from_thread());
+                }
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p.cast(), wide.len());
+                let _ = GlobalUnlock(m);
+                SetClipboardData(CF_UNICODETEXT, Some(HANDLE(m.0)))?; // from here on it is Windows' memory
+                Ok(())
+            };
+            let r = put();
+            let _ = CloseClipboard();
+            r.is_ok()
+        }
+    };
+    with(|u| u.tell(if done { "EQ copied as text. Paste it on another channel, or share it" } else { "The clipboard is in use by another program" }));
+}
+fn paste_eq(hwnd: HWND) {
+    let text = unsafe {
+        OpenClipboard(Some(hwnd)).ok().and_then(|_| {
+            let read = || {
+                let m = HGLOBAL(GetClipboardData(CF_UNICODETEXT).ok()?.0);
+                let p = GlobalLock(m) as *const u16;
+                // an EQ takes under 1 KB, so a long text need not be read to its end
+                let s = (!p.is_null()).then(|| std::slice::from_raw_parts(p, (GlobalSize(m) / 2).min(50_000)));
+                let s = s.map(|s| String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap_or_default()));
+                let _ = GlobalUnlock(m);
+                s
+            };
+            let s = read();
+            let _ = CloseClipboard();
+            s
+        })
+    };
+    with(|u| u.load(&text.unwrap_or_default()));
+}
+fn save_eq(hwnd: HWND) {
+    let dir = preset::folder();
+    let _ = std::fs::create_dir_all(&dir);
+    let (dir, mut name) = (HSTRING::from(dir.as_os_str()), [0u16; 1024]);
+    let mut d = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: w!("EQ preset\0*.txt\0"),
+        lpstrFile: windows::core::PWSTR(name.as_mut_ptr()),
+        nMaxFile: name.len() as u32,
+        lpstrInitialDir: windows::core::PCWSTR(dir.as_ptr()),
+        lpstrTitle: w!("Save the EQ as a preset"),
+        lpstrDefExt: w!("txt"),
+        Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    if !unsafe { GetSaveFileNameW(&mut d) }.as_bool() {
+        return;
+    }
+    let path = String::from_utf16_lossy(name.split(|c| *c == 0).next().unwrap_or_default());
+    with(|u| {
+        let done = std::fs::write(&path, preset::text(u.eq())).is_ok();
+        u.tell(if done { "Preset saved" } else { "The preset could not be saved there" })
+    });
+}
+fn preset_menu(hwnd: HWND, place: Option<POINT>) {
+    const MINE: usize = 100;
+    let Some(now) = with(|u| preset::text(u.eq())) else { return };
+    let current = |t: &str| preset::parse(t).is_ok_and(|e| preset::text(&e) == now);
+    let mine: Vec<(String, Option<String>)> = preset::list().into_iter().map(|(name, path)| (name, preset::read(&path))).collect();
+    let mut items: Vec<(usize, &str, bool)> =
+        mine.iter().enumerate().map(|(i, (name, t))| (MINE + i, name.as_str(), t.as_deref().is_some_and(current))).collect();
+    if !items.is_empty() {
+        items.push((0, "", false));
+    }
+    items.extend(preset::BUILT_IN.iter().enumerate().map(|(i, (name, t))| (10 + i, *name, current(t))));
+    items.extend([(0, "", false), (1, "Save as\u{2026}", false), (2, "Open presets folder", false), (0, "", false)]);
+    items.extend([(3, "Copy EQ as text\tCtrl+C", false), (4, "Paste EQ text\tCtrl+V", false)]);
+    match menu(hwnd, &items, place) {
+        0 => {}
+        1 => save_eq(hwnd),
+        2 => {
+            let dir = preset::folder();
+            let _ = std::fs::create_dir_all(&dir);
+            unsafe { ShellExecuteW(Some(hwnd), w!("open"), &HSTRING::from(dir.as_os_str()), None, None, SW_SHOWNORMAL) };
+        }
+        3 => copy_eq(hwnd),
+        4 => paste_eq(hwnd),
+        n @ MINE.. => {
+            with(|u| match &mine[n - MINE].1 {
+                Some(t) => u.load(t),
+                None => u.tell("That preset could not be read"),
+            });
+        }
+        n => {
+            with(|u| u.load(preset::BUILT_IN[n - 10].1));
+        }
+    }
 }
 
 fn tray_menu(hwnd: HWND) {
@@ -247,6 +357,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if down(VK_CONTROL) && !down(VK_MENU) && (key == VK_Z || key == VK_Y) {
                     with(|u| u.undo(key == VK_Y));
                     repaint(hwnd);
+                } else if down(VK_CONTROL) && !down(VK_MENU) && (key == VK_C || key == VK_V) {
+                    if with(|u| u.page) == Some(Page::Equalizer) {
+                        if key == VK_C {
+                            copy_eq(hwnd)
+                        } else {
+                            paste_eq(hwnd)
+                        }
+                        repaint(hwnd);
+                    }
                 } else if let Some(a) = with(|u| u.key(key.0, down(VK_SHIFT))) {
                     after(hwnd, a);
                 }

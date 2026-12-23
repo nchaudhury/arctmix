@@ -15,7 +15,9 @@ One portable exe of about 1 MB, written in Rust. No kernel driver, no account, *
 - **Program routing**: every program that makes sound is listed under a channel. Drag it to another channel, or click it to pick one, and the choice is remembered. A full channel keeps the rest behind "more", which you click. New programs are sorted by name: Discord to Chat, browsers and Spotify to Media, everything else to Game
 - **Master as a ceiling**: turning it down takes louder channels down with it; turning it up leaves them where they are
 - **Lock volume at 100%**: sets the master and all channels to 100%, and volume keys and other programs cannot change it
-- **10-point parametric EQ** per channel, plus bass, voice, treble, volume boost and smart volume. While the plug-in runs and sound plays, the live spectrum moves behind the curve. It shows the whole mix after the EQ, not just the channel you are editing
+- **10-point parametric EQ** per channel, plus bass, voice, treble, preamp and smart volume. While the plug-in runs and sound plays, the live spectrum moves behind the curve. It shows the whole mix after the EQ, not just the channel you are editing
+- **EQ presets**: save, name and load your own, or start from the four [AutoEq](https://github.com/jaakkopasanen/AutoEq) curves for this headset. Presets are plain text files in `%APPDATA%\arctmix\presets`
+- **Copy and paste an EQ** with Ctrl+C and Ctrl+V on the Equalizer page: to another channel, to a friend, or from AutoEq and Equalizer APO (parametric filters, up to 10, with a Q)
 - **Type any value**: click the number next to a slider, or move to the slider with Tab and type
 - **Undo and redo** with Ctrl+Z and Ctrl+Y, for everything except the master and microphone mute, start with Windows and the plug-in
 - **Headset settings**: noise cancelling and transparency, sidetone, gain, microphone level, mute light, auto power-off, wireless mode, output, screen and Bluetooth options. The ANC status at the top right of every page is a button too: it switches between off, transparency and on
@@ -46,7 +48,7 @@ When the app closes, or crashes, your sound plays on without the EQ. No other ou
 ## Not there yet
 
 - Spatial audio, AI noise cancelling and the other microphone filters
-- EQ presets you can name and save, and the headset's built-in hardware EQ
+- The headset's built-in hardware EQ
 - Stream output levels, live microphone preview, and the streamer mode of Sonar
 - Screen reader support. Every control works from the keyboard: Tab, arrows, Space
 - Separate Windows devices per channel, as Sonar has. Those need a kernel driver, which Microsoft signs only for registered organisations. Routing by program does the same job without one

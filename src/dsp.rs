@@ -316,7 +316,7 @@ mod tests {
         for kind in [Peak, LowShelf, HighShelf, LowPass, HighPass, Notch] {
             for f in (0..=30).map(|i| 20.0 * 1000f32.powf(i as f32 / 30.0)) {
                 for gain in [-12.0, -6.0, -0.1, 0.0, 0.1, 6.0, 12.0] {
-                    for q in [0.5, 0.707, 2.0, 10.0] {
+                    for q in [0.1, 0.2, 0.5, 0.707, 2.0, 10.0] {
                         let b = Band::new(kind, f, gain, q);
                         for rate in [44_100.0, 48_000.0, 192_000.0] {
                             let c = b.coef_at(rate);

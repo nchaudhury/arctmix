@@ -3,6 +3,8 @@ use crate::dsp::{Band, Kind, tone_bands};
 use std::path::PathBuf;
 
 pub const CHANNELS: usize = 4;
+/// Wide enough for the curves AutoEq makes.
+pub const Q_MIN: f32 = 0.1;
 pub const NAMES: [&str; CHANNELS] = ["Game", "Chat", "Media", "Aux"];
 const KINDS: [(Kind, &str); 6] = [
     (Kind::Peak, "peak"),
@@ -18,6 +20,7 @@ pub struct Eq {
     pub on: bool,
     pub bands: [Band; 10],
     pub tone: [f32; 3],
+    /// Preamp in dB. Below zero it makes room for the boosts of a loaded curve.
     pub boost: f32,
     pub level: f32,
 }
@@ -175,7 +178,7 @@ impl Config {
                         ("mute", _) => c.mute[ch] = v == "true",
                         ("on", _) => e.on = v == "true",
                         ("boost", [b]) => {
-                            if let Some(x) = num(b, 0.0, 12.0) {
+                            if let Some(x) = num(b, -12.0, 12.0) {
                                 e.boost = x
                             }
                         }
@@ -193,7 +196,7 @@ impl Config {
                             let slot = band.strip_prefix("band").and_then(|n| n.parse::<usize>().ok()).and_then(|n| e.bands.get_mut(n.wrapping_sub(1)));
                             let kind = KINDS.iter().find(|k| k.1 == *kind).map(|k| k.0);
                             if let (Some(slot), Some(kind), Some(freq), Some(gain), Some(q)) =
-                                (slot, kind, num(f, 20.0, 20_000.0), num(g, -12.0, 12.0), num(q, 0.5, 10.0))
+                                (slot, kind, num(f, 20.0, 20_000.0), num(g, -12.0, 12.0), num(q, Q_MIN, 10.0))
                             {
                                 *slot = Band { on: *on == "on", kind, freq, gain, q };
                             }
@@ -310,7 +313,7 @@ mod tests {
     fn settings_survive_a_round_trip() {
         let mut c = Config { chatmix: -0.25, lock_volume: true, close_rival: true, ..Default::default() };
         c.eq[3].bands[4] = Band { on: false, kind: Kind::Notch, freq: 1234.5, gain: 0.0, q: 7.0 };
-        c.eq[1].boost = 3.5;
+        (c.eq[1].boost, c.eq[2].boost) = (3.5, -5.8);
         (c.volume[2], c.mute[3], c.flat_when_off) = (0.4, true, true);
         c.set_master(0.9);
         c.set_route("My Game = 2.exe", 3);
@@ -324,7 +327,7 @@ mod tests {
         );
         let d = Config::default();
         assert_eq!((c.chatmix, c.eq[0].boost, c.eq[0].bands[0], c.eq[0].tone), (0.0, 12.0, d.eq[0].bands[0], d.eq[0].tone));
-        assert_eq!((c.eq[0].bands[1].freq, c.eq[0].bands[1].gain, c.eq[0].bands[1].q), (20_000.0, -12.0, 0.5));
+        assert_eq!((c.eq[0].bands[1].freq, c.eq[0].bands[1].gain, c.eq[0].bands[1].q), (20_000.0, -12.0, Q_MIN));
     }
 
     #[test]
