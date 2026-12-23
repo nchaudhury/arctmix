@@ -1,9 +1,10 @@
 //! The window: immediate mode on Direct2D. Every paint also records the clickable areas, so
 //! hit-testing, keyboard focus and drawing can never disagree.
 use crate::app::App;
-use crate::config::{Config, Eq, NAMES};
+use crate::config::{Config, Eq, NAMES, Q_MIN};
 use crate::dsp::{Band, Coef, Kind, tone_bands, total_db};
 use crate::hid::{Power, Set, State};
+use crate::preset;
 use crate::setup::Installed;
 use windows::Win32::{
     Foundation::*,
@@ -24,13 +25,14 @@ const RAISED: u32 = 0x29292c;
 const LINE: u32 = 0x303034;
 const HOVER: u32 = 0x3a3a3f; // a raised control under the mouse
 const PICKED: u32 = 0x4c4c52; // the chosen one of several options
-const SOUND: u32 = 0x40311c; // the live sound behind the equalizer: the colour of levels, dimmed to stay behind the curve
 const TEXT: u32 = 0xededee;
 const SECOND: u32 = 0xb0b0b5;
 const MUTED: u32 = 0x8c8c93;
 const ACCENT: u32 = 0xf0a63a;
 const ON_ACCENT: u32 = 0x1a1206;
 const WARN: u32 = 0xe5705f;
+/// The equalizer's colour follows frequency, warm bass to cool treble, evenly along the graph. All carry a point's dark number.
+const HUES: [u32; 5] = [0xe87a62, ACCENT, 0xcbc766, 0x58bfae, 0x76a3e2];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
@@ -70,6 +72,7 @@ pub enum Act {
     Level,
     Flat,
     Tuned,
+    Presets,
     Field(usize, u8),
     /// Noise cancelling, on the base station's screen.
     Anc,
@@ -168,6 +171,10 @@ struct Gfx {
     factory: ID2D1Factory,
     rt: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
+    /// `HUES` from the graph's left to its right.
+    hues: ID2D1LinearGradientBrush,
+    /// Clear at the graph's top, nearly the card at its floor.
+    fade: ID2D1LinearGradientBrush,
     title: IDWriteTextFormat,
     body: IDWriteTextFormat,
     small: IDWriteTextFormat,
@@ -195,6 +202,8 @@ pub struct Ui {
     redo: Vec<Step>,
     /// Wheel movement not yet worth a step.
     roll: f32,
+    /// Something to tell on the equalizer page, for a few seconds.
+    note: Option<(&'static str, Instant)>,
     focus: Option<Act>,
     /// Headset values the user just picked, with the time and the device's value then.
     picked: [Option<(u8, Instant, u8)>; FIELDS.len()],
@@ -220,6 +229,15 @@ fn graph_x(f: f32) -> f32 {
 }
 fn graph_y(db: f32) -> f32 {
     GRAPH.top + (0.5 - db.clamp(-SPAN, SPAN) / SPAN / 2.0) * (GRAPH.bottom - GRAPH.top)
+}
+/// The colour at a frequency, the same as `Gfx::hues` has there.
+fn hue(f: f32) -> u32 {
+    let p = log_pos(f, 20.0, 20_000.0).clamp(0.0, 1.0) * (HUES.len() - 1) as f32;
+    let i = (p as usize).min(HUES.len() - 2);
+    [16, 8, 0].into_iter().fold(0, |c, bits| {
+        let (a, b) = ((HUES[i] >> bits & 255) as f32, (HUES[i + 1] >> bits & 255) as f32);
+        c | ((a + (b - a) * (p - i as f32)).round() as u32) << bits
+    })
 }
 /// The dot of a point. Kinds without gain sit on the zero line.
 fn dot_at(b: &Band) -> (f32, f32) {
@@ -320,7 +338,17 @@ impl Gfx {
                 )?;
                 Ok(f)
             };
+            // made once: a repaint only sets how strong they are
+            let gradient = |stops: &[D2D1_GRADIENT_STOP], x: f32, y: f32| -> Result<ID2D1LinearGradientBrush> {
+                let stops = rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                let span = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: at(GRAPH.left, GRAPH.top), endPoint: at(x, y) };
+                rt.CreateLinearGradientBrush(&span, None, &stops)
+            };
+            let across: [_; HUES.len()] = std::array::from_fn(|i| D2D1_GRADIENT_STOP { position: i as f32 / (HUES.len() - 1) as f32, color: rgb(HUES[i]) });
+            let down = [(0.0, 0.0), (1.0, 0.75)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: D2D1_COLOR_F { a, ..rgb(CARD) } });
             Ok(Self {
+                hues: gradient(&across, GRAPH.right, GRAPH.top)?,
+                fade: gradient(&down, GRAPH.left, GRAPH.bottom)?,
                 title: font(&ui, 15.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
                 body: font(&ui, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 small: font(&ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
@@ -374,27 +402,41 @@ impl Gfx {
     fn right(&self, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, c: u32) {
         self.text(s, f, r, c, DWRITE_TEXT_ALIGNMENT_TRAILING)
     }
-    /// A smooth shape through `pts`, filled down to `floor`.
-    fn area(&self, pts: &[Vector2], floor: f32, c: u32) -> Result<()> {
+    /// `hues` at `opacity`.
+    fn hued(&self, opacity: f32) -> &ID2D1LinearGradientBrush {
+        unsafe {
+            self.hues.SetOpacity(opacity);
+        }
+        &self.hues
+    }
+    /// A smooth shape through `pts` in the frequency colours: dim, fading toward `floor`, with a brighter top edge.
+    fn area(&self, pts: &[Vector2], floor: f32) -> Result<()> {
         let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return Ok(()) };
         unsafe {
             let path = self.factory.CreatePathGeometry()?;
             let sink = path.Open()?;
+            // only the top is stroked, not the sides and the floor
+            sink.SetSegmentFlags(D2D1_PATH_SEGMENT_FORCE_UNSTROKED);
             sink.BeginFigure(at(first.x, floor), D2D1_FIGURE_BEGIN_FILLED);
             sink.AddLine(*first);
+            sink.SetSegmentFlags(D2D1_PATH_SEGMENT_NONE);
             for p in pts.windows(2) {
                 let mid = at((p[0].x + p[1].x) / 2.0, (p[0].y + p[1].y) / 2.0);
                 sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: p[0], point2: mid });
             }
             sink.AddLine(*last);
+            sink.SetSegmentFlags(D2D1_PATH_SEGMENT_FORCE_UNSTROKED);
             sink.AddLine(at(last.x, floor));
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
-            self.rt.FillGeometry(&path, self.ink(c), None::<&ID2D1Brush>);
+            self.rt.FillGeometry(&path, self.hued(0.5), None::<&ID2D1Brush>);
+            self.rt.FillGeometry(&path, &self.fade, None::<&ID2D1Brush>);
+            self.rt.DrawGeometry(&path, self.hued(0.7), 1.5, None::<&ID2D1StrokeStyle>);
             Ok(())
         }
     }
-    fn curve(&self, pts: impl Iterator<Item = Vector2>, c: u32, width: f32) -> Result<()> {
+    /// A line in `c`, or else in the frequency colours, edged dark to stay clear over the live sound.
+    fn curve(&self, pts: impl Iterator<Item = Vector2>, c: Option<u32>, width: f32) -> Result<()> {
         unsafe {
             let path = self.factory.CreatePathGeometry()?;
             let sink = path.Open()?;
@@ -403,7 +445,12 @@ impl Gfx {
             }
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
             sink.Close()?;
-            self.rt.DrawGeometry(&path, self.ink(c), width, None::<&ID2D1StrokeStyle>);
+            self.rt.DrawGeometry(&path, self.ink(CARD), width + 3.0, None::<&ID2D1StrokeStyle>);
+            let ink: &ID2D1Brush = match c {
+                Some(c) => self.ink(c),
+                None => self.hued(1.0),
+            };
+            self.rt.DrawGeometry(&path, ink, width, None::<&ID2D1StrokeStyle>);
             Ok(())
         }
     }
@@ -415,6 +462,7 @@ pub enum After {
     AppMenu(usize),
     /// The programs of a channel that do not fit in its strip.
     MoreMenu(usize),
+    Presets,
     /// Install or remove the plug-in, with admin rights.
     Plugin,
 }
@@ -438,6 +486,7 @@ impl Ui {
             undo: vec![],
             redo: vec![],
             roll: 0.0,
+            note: None,
             focus: None,
             picked: [None; FIELDS.len()],
         }
@@ -814,6 +863,7 @@ impl Ui {
     fn equalizer(&mut self, g: &Gfx) {
         self.segments(g, rect(24.0, 80.0, 360.0, 36.0), &NAMES, self.channel, Act::Channel);
         let e = self.app.cfg.eq[self.channel].clone();
+        self.button(g, rect(576.0, 82.0, 96.0, 32.0), "Presets", Act::Presets, false);
         self.button(g, rect(680.0, 82.0, 72.0, 32.0), "Flat", Act::Flat, false);
         self.button(g, rect(760.0, 82.0, 120.0, 32.0), "Default tuning", Act::Tuned, false);
         g.right("EQ", &g.small, rect(896.0, 86.0, 32.0, 24.0), SECOND);
@@ -824,10 +874,12 @@ impl Ui {
         let sound = &self.app.spectrum.columns;
         if sound.iter().any(|h| *h > 0.0) {
             let (step, tall) = ((GRAPH.right - GRAPH.left) / (sound.len() - 1) as f32, GRAPH.bottom - GRAPH.top);
-            let tops: Vec<Vector2> = sound.iter().enumerate().map(|(i, h)| at(GRAPH.left + i as f32 * step, GRAPH.bottom - h * tall)).collect();
-            let _ = g.area(&tops, GRAPH.bottom, SOUND);
+            // a silent column's edge sinks out of the graph, under the frame
+            let floor = GRAPH.bottom + 1.0;
+            let tops: Vec<Vector2> = sound.iter().enumerate().map(|(i, h)| at(GRAPH.left + i as f32 * step, floor - h * (tall + 1.0))).collect();
+            let _ = g.area(&tops, floor);
             // a frame in the window's colour rounds off the corners the shape has filled
-            g.stroke(rect(GRAPH.left - 3.0, GRAPH.top - 3.0, GRAPH.right - GRAPH.left + 6.0, tall + 6.0), 17.0, BG, 6.0);
+            g.stroke(rect(GRAPH.left - 4.0, GRAPH.top - 4.0, GRAPH.right - GRAPH.left + 8.0, tall + 8.0), 18.0, BG, 8.0);
         }
         for d in [-12.0, -6.0, 0.0, 6.0, 12.0] {
             g.line(at(GRAPH.left, graph_y(d)), at(GRAPH.right, graph_y(d)), if d == 0.0 { PICKED } else { LINE });
@@ -864,22 +916,48 @@ impl Ui {
         if e.on
             && let Some(b) = e.bands.get(self.point).filter(|b| b.on)
         {
-            let _ = g.curve(shape(vec![b.coef()]), MUTED, 1.0);
+            let _ = g.curve(shape(vec![b.coef()]), Some(MUTED), 1.0);
         }
         let all: Vec<Coef> = e.bands.iter().copied().chain(tone_bands(e.tone)).filter(|b| b.on).map(|b| b.coef()).collect();
-        let _ = g.curve(shape(all), if e.on { ACCENT } else { MUTED }, 2.5);
+        let _ = g.curve(shape(all), (!e.on).then_some(MUTED), 2.5);
         // hit areas in number order for Tab
         let over: [bool; 10] = std::array::from_fn(|i| {
             let (x, y) = dot_at(&e.bands[i]);
             self.hot(rect(x - 12.0, y - 12.0, 24.0, 24.0), Act::Point(i), Drag::Graph)
         });
+        // what the mouse or keyboard is on, at the side of the graph away from it, or it would hide points
+        let on = [self.held.map(|h| h.act), self.hover, self.focus].into_iter().flatten().find_map(|a| match a {
+            Act::Point(i) => e.bands.get(i).map(|b| (i, b)),
+            _ => None,
+        });
+        let about = on.map(|(i, b)| {
+            let gain = if b.kind.has_gain() { format!("{}   ", db(b.gain)) } else { String::new() };
+            let keys = if self.focus == Some(Act::Point(i)) { "Arrows move it, Enter for more" } else { "Wheel: Q   Double-click: 0 dB" };
+            format!("{}   {}   {gain}Q {:.2}      {keys}", i + 1, hz(b.freq), b.q)
+        });
+        if let Some(s) = self.note.map(|n| n.0.to_string()).or(about) {
+            let left = on.is_none_or(|(_, b)| dot_at(b).0 > (GRAPH.left + GRAPH.right) / 2.0);
+            let r = rect(if left { GRAPH.left + 8.0 } else { GRAPH.right - 408.0 }, GRAPH.top + 8.0, 400.0, 28.0);
+            g.fill(r, 8.0, RAISED);
+            g.mid(&s, &g.small, r, TEXT);
+        }
         // drawn with the selected point last, so no other covers it
         for i in (0..10).filter(|i| *i != self.point).chain([self.point]) {
             let b = e.bands[i];
             let (x, y) = dot_at(&b);
             let me = i == self.point;
-            g.dot(x, y, if me || over[i] { 11.0 } else { 9.0 }, if me { ACCENT } else { TEXT });
-            g.mid(&(i + 1).to_string(), &g.small, rect(x - 12.0, y - 11.0, 24.0, 20.0), ON_ACCENT);
+            let (r, c) = (if me || over[i] { 11.0 } else { 9.0 }, hue(b.freq));
+            if me {
+                g.dot(x, y, r + 3.5, TEXT);
+            }
+            // a dark rim parts the dot from the curve, which has its colour
+            g.dot(x, y, r + 1.5, CARD);
+            g.dot(x, y, r, c);
+            // a point that is off is only a ring, so its strike shows on any colour
+            if !b.on {
+                g.dot(x, y, r - 1.5, CARD);
+            }
+            g.mid(&(i + 1).to_string(), &g.small, rect(x - 12.0, y - 11.0, 24.0, 20.0), if b.on { ON_ACCENT } else { c });
             if !b.on {
                 g.line(at(x - 9.0, y + 9.0), at(x + 9.0, y - 9.0), WARN);
             }
@@ -904,7 +982,7 @@ impl Ui {
             (Act::Tone(0), "Bass", db(e.tone[0]), 0.5),
             (Act::Tone(1), "Voice", db(e.tone[1]), 0.5),
             (Act::Tone(2), "Treble", db(e.tone[2]), 0.5),
-            (Act::Boost, "Volume boost", db(e.boost), 0.0),
+            (Act::Boost, "Preamp", db(e.boost), 0.5),
             (Act::Level, "Smart volume", level, 0.0),
         ]
         .into_iter()
@@ -931,9 +1009,9 @@ impl Ui {
         self.picked[i].filter(|p| p.1.elapsed() < HOLD && p.2 == real).map_or(real, |p| p.0)
     }
 
-    /// True when a pick runs out: one the device ignored must leave the screen without waiting for the mouse.
+    /// True when a note or a pick runs out: one the device ignored must leave the screen without waiting for the mouse.
     pub fn expired(&mut self) -> bool {
-        let mut any = false;
+        let mut any = self.note.take_if(|n| n.1.elapsed() >= HOLD * 2).is_some();
         for p in &mut self.picked {
             any |= p.take_if(|p| p.1.elapsed() >= HOLD).is_some();
         }
@@ -1021,9 +1099,9 @@ impl Ui {
             Act::Freq => log_pos(b.freq, 20.0, 20_000.0),
             Act::Gain if !b.kind.has_gain() => 0.5,
             Act::Gain => sym(b.gain),
-            Act::Q => log_pos(b.q, 0.5, 10.0),
+            Act::Q => log_pos(b.q, Q_MIN, 10.0),
             Act::Tone(i) => sym(e.tone[i]),
-            Act::Boost => e.boost / 12.0,
+            Act::Boost => sym(e.boost),
             Act::Level => e.level,
             Act::FieldSlide(i) => (self.field(i).max(1) - 1) as f32 / 9.0,
             _ => 0.0,
@@ -1040,9 +1118,8 @@ impl Ui {
             match act {
                 Act::ChatMix => catch(p * 200.0 - 100.0, 3.0),
                 Act::Freq => log_val(p, 20.0, 20_000.0),
-                Act::Gain | Act::Tone(_) => catch(p * 24.0 - 12.0, 0.25),
-                Act::Q => log_val(p, 0.5, 10.0),
-                Act::Boost => p * 12.0,
+                Act::Gain | Act::Tone(_) | Act::Boost => catch(p * 24.0 - 12.0, 0.25),
+                Act::Q => log_val(p, Q_MIN, 10.0),
                 Act::FieldSlide(_) => p * 9.0 + 1.0,
                 _ => p * 100.0,
             },
@@ -1064,9 +1141,9 @@ impl Ui {
             Act::Freq => e.bands[pt].freq = v.clamp(20.0, 20_000.0).round(),
             Act::Gain if !e.bands[pt].kind.has_gain() => return,
             Act::Gain => e.bands[pt].gain = gain,
-            Act::Q => e.bands[pt].q = round_to(v.clamp(0.5, 10.0), 0.01),
+            Act::Q => e.bands[pt].q = round_to(v.clamp(Q_MIN, 10.0), 0.01),
             Act::Tone(i) => e.tone[i] = gain,
-            Act::Boost => e.boost = gain.max(0.0),
+            Act::Boost => e.boost = gain,
             Act::Level => e.level = part,
             Act::FieldSlide(i) => return self.pick(i, v.round().clamp(1.0, 10.0) as u8),
             _ => return,
@@ -1209,6 +1286,32 @@ impl Ui {
         self.record(from, None);
     }
 
+    // ---- the channel's EQ as text ----
+
+    pub fn eq(&self) -> &Eq {
+        &self.app.cfg.eq[self.channel]
+    }
+    pub fn tell(&mut self, note: &'static str) {
+        self.note = Some((note, Instant::now()));
+    }
+    /// Replaces the channel's EQ. Smart volume is not part of a curve and stays.
+    pub fn load(&mut self, text: &str) {
+        if self.edit.is_some() || self.before.is_some() {
+            return; // never under a drag or a number being typed
+        }
+        match preset::parse(text) {
+            Ok(eq) => {
+                let from = self.snap();
+                let e = &mut self.app.cfg.eq[self.channel];
+                *e = Eq { level: e.level, ..eq };
+                self.app.apply();
+                self.record(from, None);
+                self.note = None;
+            }
+            Err(why) => self.tell(why),
+        }
+    }
+
     fn pick(&mut self, i: usize, v: u8) {
         if self.app.rival || self.field(i) == v {
             return;
@@ -1251,6 +1354,7 @@ impl Ui {
             }
             Act::App(i) => return After::AppMenu(i),
             Act::More(c) => return After::MoreMenu(c),
+            Act::Presets => return After::Presets,
             Act::Plugin if self.app.plugin == Installed::Off => {
                 self.app.allow_effects();
                 return After::Nothing;
@@ -1288,8 +1392,9 @@ impl Ui {
                 let i = k.iter().position(|x| *x == e.bands[pt].kind).unwrap_or(0);
                 e.bands[pt].kind = k[(i + 1) % k.len()];
             }
-            Act::Flat => *e = Eq { boost: e.boost, level: e.level, ..Eq::flat() },
-            Act::Tuned => *e = Eq { boost: e.boost, level: e.level, ..Eq::tuned(if ch == 2 { 3.0 } else { 2.0 }) },
+            // a preamp below zero belongs to the curve it came with
+            Act::Flat => *e = Eq { boost: e.boost.max(0.0), level: e.level, ..Eq::flat() },
+            Act::Tuned => *e = Eq { boost: e.boost.max(0.0), level: e.level, ..Eq::tuned(if ch == 2 { 3.0 } else { 2.0 }) },
             _ => return After::Nothing,
         }
         self.app.apply();
@@ -1413,8 +1518,8 @@ impl Ui {
         self.finish();
         let from = self.snap();
         match act {
-            Some(a @ (Act::ChatMix | Act::Gain | Act::Tone(_))) => self.set_value(a, 0.5),
-            Some(a @ (Act::Boost | Act::Level)) => self.set_value(a, 0.0),
+            Some(a @ (Act::ChatMix | Act::Gain | Act::Tone(_) | Act::Boost)) => self.set_value(a, 0.5),
+            Some(a @ Act::Level) => self.set_value(a, 0.0),
             Some(Act::Point(i)) if i != usize::MAX => {
                 self.point = i;
                 self.set_value(Act::Gain, 0.5)
@@ -1435,7 +1540,7 @@ impl Ui {
             return;
         }
         self.finish();
-        let (from, h) = (self.snap(), self.find(x, y));
+        let (from, h) = (self.snap(), self.held.or_else(|| self.find(x, y))); // a drag keeps its control
         match h {
             Some(Hot { act: Act::Point(i), .. }) if i != usize::MAX => {
                 self.point = i;
@@ -1492,6 +1597,13 @@ impl Ui {
         }
         let now = self.focus.and_then(|f| stops.iter().position(|h| h.act == f));
         if key == TAB {
+            if self.held.is_some() {
+                return After::Nothing; // or the drag would go on with another point
+            }
+            if shift && self.focus == Some(Act::PointOn) {
+                self.focus = Some(Act::Point(self.point)); // not the last point, which would then be selected
+                return After::Nothing;
+            }
             let n = stops.len();
             let next = match (now, shift) {
                 (None, false) => 0,
@@ -1516,7 +1628,12 @@ impl Ui {
             0x26 => (0.0, 1.0),
             0x28 => (0.0, -1.0),
             0x20 | 0x0d if h.drag == Drag::Click => return self.click(h.act),
-            0x0d if h.drag != Drag::Graph => {
+            // Tab would walk on through the other points and select them
+            0x20 | 0x0d if h.drag == Drag::Graph => {
+                self.focus = Some(Act::PointOn);
+                return After::Nothing;
+            }
+            0x0d => {
                 self.edit(h.act);
                 return After::Nothing;
             }
@@ -1655,6 +1772,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn colour_follows_frequency_and_carries_the_point_numbers() {
+        assert_eq!((hue(1.0), hue(20.0), hue(20_000.0), hue(96_000.0)), (HUES[0], HUES[0], HUES[4], HUES[4]));
+        assert_eq!(hue(20.0 * 1000f32.powf(0.25)), HUES[1], "the stops are evenly spread along the graph");
+        let lum = |c: u32| {
+            let l = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            let c = rgb(c);
+            0.2126 * l(c.r) + 0.7152 * l(c.g) + 0.0722 * l(c.b)
+        };
+        for i in 0..=100 {
+            let c = hue(log_val(i as f32 / 100.0, 20.0, 20_000.0));
+            assert!((lum(c) + 0.05) / (lum(ON_ACCENT) + 0.05) >= 4.5, "{c:06x}");
+        }
+    }
+
     /// The page once said "installed" while Windows did not run the plug-in.
     #[test]
     fn only_a_running_plug_in_is_said_to_do_the_eq() {
@@ -1763,10 +1895,11 @@ mod tests {
             (Act::Gain, "90", "12.0"),
             (Act::Gain, "0.2", "0.2"),
             (Act::Gain, "\u{2212}2.5", "-2.5"),
-            (Act::Q, "0", "0.50"),
+            (Act::Q, "0", "0.10"),
             (Act::Level, "1e30", "100"),
             (Act::Boost, "nan", "0.0"),
-            (Act::Boost, "-4", "0.0"),
+            (Act::Boost, "-4", "-4.0"),
+            (Act::Boost, "-40", "-12.0"),
         ] {
             type_in(&mut ui, act, text);
             assert_eq!(ui.plain(act), shown, "{act:?} {text}");
@@ -2096,6 +2229,60 @@ mod tests {
         ui.app.rival = true;
         draw(&mut ui);
         assert!(!ui.hots.iter().any(|h| matches!(h.act, Act::Field(..) | Act::FieldSlide(_))), "the other software owns the headset");
+    }
+
+    #[test]
+    fn enter_on_a_point_leads_to_its_controls_and_back() {
+        let mut ui = demo();
+        ui.page = Page::Equalizer;
+        draw(&mut ui);
+        (ui.point, ui.focus) = (4, Some(Act::Point(4)));
+        ui.key(0x0d, false);
+        assert_eq!((ui.focus, ui.point), (Some(Act::PointOn), 4));
+        ui.key(9, false);
+        ui.key(9, false);
+        assert_eq!((ui.focus, ui.point), (Some(Act::Freq), 4));
+        for _ in 0..3 {
+            ui.key(9, true);
+        }
+        assert_eq!((ui.focus, ui.point), (Some(Act::Point(4)), 4));
+    }
+
+    #[test]
+    fn a_drag_keeps_its_point_whatever_the_wheel_and_tab_do() {
+        let mut ui = demo();
+        ui.page = Page::Equalizer;
+        ui.app.cfg.eq[0].bands[3].kind = Kind::Notch;
+        draw(&mut ui);
+        let before = ui.app.cfg.eq[0].bands;
+        let ((x, y), over) = (dot_at(&before[3]), dot_at(&before[7]));
+        ui.down(x, y);
+        ui.moved(over.0, over.1);
+        ui.wheel(over.0, over.1, 1.0);
+        ui.key(9, false);
+        ui.moved(over.0 + 20.0, over.1);
+        ui.up(over.0 + 20.0, over.1);
+        let now = ui.app.cfg.eq[0].bands;
+        assert!(ui.point == 3 && now[7] == before[7] && now[0] == before[0]);
+        assert!(now[3].q > before[3].q && now[3].freq > before[7].freq);
+    }
+
+    #[test]
+    fn a_loaded_eq_is_one_undo_step_and_a_bad_one_changes_nothing() {
+        let mut ui = demo();
+        ui.page = Page::Equalizer;
+        ui.app.cfg.eq[0].level = 0.4;
+        let start = ui.app.cfg.clone();
+        ui.load("no equalizer at all");
+        assert!(ui.app.cfg == start && ui.note.is_some());
+        ui.load(preset::BUILT_IN[0].1);
+        assert!(ui.note.is_none() && ui.eq().boost == -5.8 && ui.eq().level == 0.4);
+        draw(&mut ui);
+        click_on(&mut ui, Act::Flat, Drag::Click);
+        assert_eq!(ui.eq().boost, 0.0, "the preamp goes with its curve");
+        ui.undo(false);
+        ui.undo(false);
+        assert_eq!(ui.app.cfg, start);
     }
 
     #[test]
