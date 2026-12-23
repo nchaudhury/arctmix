@@ -23,6 +23,9 @@ const EFFECT: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
 const MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
 const MODE_DEFAULT: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
 
+/// Windows' "Audio enhancements" switch for the output: 1 is off, and then no plug-in runs there.
+const DISABLED: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
+
 fn class() -> String {
     format!(r"SOFTWARE\Classes\CLSID\{CLSID}")
 }
@@ -118,6 +121,8 @@ pub enum Installed {
     No,
     /// From another version of the app.
     Old,
+    /// In place, but "Audio enhancements" is off for this output, so Windows does not run it.
+    Off,
     Yes,
 }
 /// Whether this build can install the plug-in.
@@ -127,8 +132,8 @@ pub fn available() -> bool {
 
 /// Whether this output uses the plug-in. Works without admin rights.
 pub fn installed(id: &str) -> Installed {
-    let read = || Key::open(&format!(r"{RENDER}\{}\FxProperties", guid(id)?), KEY_QUERY_VALUE).ok()?.get(EFFECT).ok()?;
-    if read().is_none_or(|v| v != text(CLSID)) {
+    let read = |name| Key::open(&format!(r"{RENDER}\{}\FxProperties", guid(id)?), KEY_QUERY_VALUE).ok()?.get(name).ok()?;
+    if read(EFFECT).is_none_or(|v| v != text(CLSID)) {
         return Installed::No;
     }
     static SAME: std::sync::Mutex<Option<(std::time::SystemTime, bool)>> = std::sync::Mutex::new(None);
@@ -139,7 +144,11 @@ pub fn installed(id: &str) -> Installed {
     if same.is_none_or(|s| s.0 != time) {
         *same = Some((time, !available() || std::fs::read(&dll).is_ok_and(|d| d == DLL)));
     }
-    if same.is_some_and(|s| s.1) { Installed::Yes } else { Installed::Old }
+    match same.is_some_and(|s| s.1) {
+        false => Installed::Old,
+        true if read(DISABLED) == Some(number(1)) => Installed::Off,
+        true => Installed::Yes,
+    }
 }
 
 fn audio_service(on: bool) -> Result<()> {
@@ -234,11 +243,12 @@ pub fn install(id: &str) -> Result<()> {
         // a second install must not take our own entry for the original
         if out.get(EFFECT)? != Some(text(CLSID)) {
             let before = Key::create(&format!(r"{BACKUP}\{guid}"))?;
-            for name in [EFFECT, MODES] {
+            for name in [EFFECT, MODES, DISABLED] {
                 before.put(name, out.get(name)?.as_ref())?;
             }
         }
         out.put(MODES, Some(&list(MODE_DEFAULT)))?;
+        out.put(DISABLED, Some(&number(0)))?;
         out.put(EFFECT, Some(&text(CLSID)))
     });
     if r.is_err() {
@@ -256,7 +266,7 @@ pub fn remove() -> Result<()> {
             if let Ok(out) = output(&guid)
                 && out.get(EFFECT)? == Some(text(CLSID))
             {
-                for name in [EFFECT, MODES] {
+                for name in [EFFECT, MODES, DISABLED] {
                     out.put(name, before.get(name)?.as_ref())?;
                 }
             }

@@ -4,8 +4,8 @@
 // the filters use Q 0.707, not the square root of one half
 #![allow(clippy::approx_constant)]
 mod app;
-mod audio;
 mod config;
+#[allow(dead_code)] // half of it is for the plug-in
 mod dsp;
 mod hid;
 #[allow(dead_code)] // half of it is for the plug-in
@@ -57,8 +57,7 @@ fn repaint(hwnd: HWND) {
     }
 }
 /// Catches the volume keys while they would do nothing: hotkey 0 is down, 1 mute, 2 up.
-/// Runs on every tick: a key that another program holds is tried again until it is free. Also runs on news
-/// from Windows, so that a held volume-up key carries on once the spare output is at 100 %.
+/// Runs on every tick: a key that another program holds is tried again until it is free.
 fn volume_keys(hwnd: HWND) {
     thread_local!(static CAUGHT: std::cell::Cell<[bool; 3]> = const { std::cell::Cell::new([false; 3]) });
     let Some(want) = with(|u| u.app.wants_keys()) else { return };
@@ -157,18 +156,6 @@ fn after(hwnd: HWND, a: After) {
                     let failed = setup::elevated(&args).is_err_and(|e| e.code() != ERROR_CANCELLED.to_hresult());
                     unsafe { PostMessageW(Some(HWND(window as _)), WM_PLUGIN, WPARAM(failed as usize), LPARAM(0)) }
                 });
-            }
-        }
-        After::SpareMenu => {
-            let Some((list, now)) = with(|u| {
-                u.app.attach(); // outputs plugged in or removed since the last look
-                (u.app.spares.clone(), u.app.spare().map(|d| d.id.clone()))
-            }) else {
-                return;
-            };
-            let names: Vec<String> = list.iter().map(|d| d.name.clone()).collect();
-            if let Some(i) = numbered(&names, list.iter().position(|d| Some(&d.id) == now.as_ref())) {
-                with(|u| u.app.use_spare(list[i].id.clone()));
             }
         }
     }
@@ -383,15 +370,6 @@ fn main() -> Result<()> {
         ["--plugin-install", output] => return setup::install(output),
         ["--plugin-remove"] => return setup::remove(),
         _ => {}
-    }
-    if let [flag, pid] = args.as_slice()
-        && flag == "--guard"
-    {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        route::guard(pid.parse().unwrap_or(0));
-        return Ok(());
     }
     unsafe {
         let _one = CreateMutexW(None, false, w!(r"Local\arctmix-app"))?;
