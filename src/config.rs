@@ -9,6 +9,8 @@ pub const NAMES: [&str; CHANNELS] = ["Game", "Chat", "Media", "Aux"];
 /// What has an equalizer: the channels, and after them the microphone.
 pub const EQS: [&str; CHANNELS + 1] = ["Game", "Chat", "Media", "Aux", "Mic"];
 pub const MIC: usize = crate::link::MIC;
+/// Before the channel's name on the lines of `Config::tuned`.
+const OWN: &str = "default-";
 const KINDS: [(Kind, &str); 6] = [
     (Kind::Peak, "peak"),
     (Kind::LowShelf, "lowshelf"),
@@ -50,6 +52,10 @@ impl Eq {
         ];
         Self { bands: bands.map(|(k, f, g, q)| Band::new(k, f, g, q)), tone: [bass, 0.0, 0.0], ..Self::flat() }
     }
+    /// What "Default tuning" loads on a channel until the user saves their own.
+    pub fn factory(ch: usize) -> Self {
+        Self::tuned(if ch == 2 { 3.0 } else { 2.0 })
+    }
     /// While on, every filter in a fixed order: the audio chain keeps each one's memory by its place.
     pub fn active(&self) -> Vec<Band> {
         if !self.on {
@@ -74,6 +80,8 @@ pub struct Params {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Config {
     pub eq: [Eq; EQS.len()],
+    /// The user's own default tuning per channel, in place of `Eq::factory`.
+    pub tuned: [Option<Eq>; CHANNELS],
     pub volume: [f32; CHANNELS],
     pub mute: [bool; CHANNELS],
     pub master: f32,
@@ -93,7 +101,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            eq: [Eq::tuned(2.0), Eq::flat(), Eq::tuned(3.0), Eq::flat(), Eq::flat()],
+            eq: [Eq::factory(0), Eq::flat(), Eq::factory(2), Eq::flat(), Eq::flat()],
+            tuned: [const { None }; CHANNELS],
             volume: [1.0; CHANNELS],
             mute: [false; CHANNELS],
             master: 1.0,
@@ -134,7 +143,8 @@ impl Config {
         for i in 0..CHANNELS {
             o += &format!("{0}.volume = {1}\n{0}.mute = {2}\n", NAMES[i].to_lowercase(), self.volume[i], self.mute[i]);
         }
-        for (name, e) in EQS.iter().zip(&self.eq) {
+        let own = NAMES.iter().zip(&self.tuned).filter_map(|(n, e)| Some((format!("{OWN}{n}"), e.as_ref()?)));
+        for (name, e) in EQS.iter().map(|n| n.to_string()).zip(&self.eq).chain(own) {
             let n = name.to_lowercase();
             o += &format!("{n}.on = {}\n{n}.tone = {} {} {}\n{n}.boost = {}\n{n}.level = {}\n", e.on, e.tone[0], e.tone[1], e.tone[2], e.boost, e.level);
             for (i, b) in e.bands.iter().enumerate() {
@@ -173,16 +183,21 @@ impl Config {
                 }
                 _ => {
                     let Some((name, field)) = key.split_once('.') else { continue };
+                    let (own, name) = name.strip_prefix(OWN).map_or((false, name), |n| (true, n));
                     let Some(ch) = EQS.iter().position(|n| n.eq_ignore_ascii_case(name)) else { continue };
-                    let e = &mut c.eq[ch];
+                    let e = match c.tuned.get_mut(ch) {
+                        Some(t) if own => t.get_or_insert_with(|| Eq::factory(ch)),
+                        None if own => continue, // the microphone has none
+                        _ => &mut c.eq[ch],
+                    };
                     let parts: Vec<&str> = v.split_whitespace().collect();
                     match (field, parts.as_slice()) {
-                        ("volume", [x]) if ch < CHANNELS => {
+                        ("volume", [x]) if ch < CHANNELS && !own => {
                             if let Some(x) = num(x, 0.0, 1.0) {
                                 c.volume[ch] = x
                             }
                         }
-                        ("mute", _) if ch < CHANNELS => c.mute[ch] = v == "true",
+                        ("mute", _) if ch < CHANNELS && !own => c.mute[ch] = v == "true",
                         ("on", _) => e.on = v == "true",
                         ("boost", [b]) => {
                             if let Some(x) = num(b, -12.0, 12.0) {
@@ -237,6 +252,7 @@ impl Config {
             one(&mut self.eq[c], &from.eq[c], &to.eq[c]);
         }
         for c in 0..CHANNELS {
+            one(&mut self.tuned[c], &from.tuned[c], &to.tuned[c]);
             one(&mut self.volume[c], &from.volume[c], &to.volume[c]);
             one(&mut self.mute[c], &from.mute[c], &to.mute[c]);
         }
@@ -333,9 +349,13 @@ mod tests {
         (c.volume[2], c.mute[3], c.flat_when_off) = (0.4, true, true);
         c.set_master(0.9);
         c.set_route("My Game = 2.exe", 3);
+        c.tuned[1] = Some(Eq { boost: -4.0, ..c.eq[3].clone() });
         assert_eq!(Config::parse(&c.text()), c);
         let odd = Config::parse("mic.volume = 0.2\nmic.mute = true\nroute.game = mic");
         assert_eq!(odd, Config::default(), "the microphone is no channel for programs");
+        assert_eq!(Config::parse("default-mic.boost = 3"), Config::default(), "and has no default tuning");
+        let c = Config::parse("default-game.volume = 0.2\ndefault-game.mute = true");
+        assert_eq!((c.volume[0], c.mute[0]), (1.0, false), "a saved tuning holds no fader");
     }
 
     #[test]

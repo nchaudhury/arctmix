@@ -282,6 +282,13 @@ fn preset_menu(hwnd: HWND, place: Option<POINT>) {
     }
     items.extend([(1, "Save as\u{2026}", false), (2, "Open presets folder", false), (0, "", false)]);
     items.extend([(3, "Copy EQ as text\tCtrl+C", false), (4, "Paste EQ text\tCtrl+V", false)]);
+    // the button next to the menu does the same when held, which the keyboard cannot
+    if let Some(own) = with(|u| u.app.cfg.tuned.get(u.channel).map(|t| t.is_some())).flatten() {
+        items.extend([(0, "", false), (5, "Save as default tuning", false)]);
+        if own {
+            items.push((6, "Reset default tuning", false));
+        }
+    }
     match menu(hwnd, &items, place) {
         0 => {}
         1 => save_eq(hwnd),
@@ -292,6 +299,9 @@ fn preset_menu(hwnd: HWND, place: Option<POINT>) {
         }
         3 => copy_eq(hwnd),
         4 => paste_eq(hwnd),
+        n @ 5..=6 => {
+            with(|u| u.set_default(n == 5));
+        }
         n @ MINE.. => {
             with(|u| match &mine[n - MINE].1 {
                 Some(t) => u.load(t),
@@ -429,9 +439,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let shown = visible(hwnd);
                     u.app.read_mic(u.page == Page::Mixer && shown);
                     let moved = u.app.read_spectrum(u.page == Page::Equalizer && shown, u.channel);
+                    let holding = u.holding();
                     match u.page {
                         Page::Mixer => old != (u.app.peaks, u.app.mic_peak),
-                        Page::Equalizer => moved,
+                        Page::Equalizer => moved || holding,
                         _ => false,
                     }
                 }) == Some(true)
