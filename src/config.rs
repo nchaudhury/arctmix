@@ -1,8 +1,8 @@
 //! Settings, stored as plain `key = value` lines in %APPDATA%\arctmix\config.txt.
-use crate::audio::{CHANNELS, Params};
 use crate::dsp::{Band, Kind, tone_bands};
 use std::path::PathBuf;
 
+pub const CHANNELS: usize = 4;
 pub const NAMES: [&str; CHANNELS] = ["Game", "Chat", "Media", "Aux"];
 const KINDS: [(Kind, &str); 6] = [
     (Kind::Peak, "peak"),
@@ -57,6 +57,14 @@ pub fn folder() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("arctmix")
 }
 
+/// What the plug-in applies to one channel.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Params {
+    pub bands: Vec<Band>,
+    pub gain: f32,
+    pub level: f32,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Config {
     pub eq: [Eq; CHANNELS],
@@ -65,12 +73,8 @@ pub struct Config {
     pub master: f32,
     /// Which channel each program plays on, by exe name in lower case.
     pub routes: Vec<(String, usize)>,
-    /// Device id of the output programs play into; empty picks one.
-    pub spare: String,
     /// Skip the EQ while the headset is off and the base station plays to its line out.
     pub flat_when_off: bool,
-    /// Take the headset for this app alone, for the shortest delay.
-    pub exclusive: bool,
     /// -1 all game .. 1 all chat.
     pub chatmix: f32,
     pub lock_volume: bool,
@@ -86,9 +90,7 @@ impl Default for Config {
             mute: [false; CHANNELS],
             master: 1.0,
             routes: vec![],
-            spare: String::new(),
             flat_when_off: false,
-            exclusive: true,
             chatmix: 0.0,
             lock_volume: false,
             close_rival: false,
@@ -114,8 +116,8 @@ impl Config {
 
     fn text(&self) -> String {
         let mut o = format!(
-            "chatmix = {}\nlock_volume = {}\nclose_rival = {}\nmaster = {}\nspare = {}\nflat_when_off = {}\nexclusive = {}\n",
-            self.chatmix, self.lock_volume, self.close_rival, self.master, self.spare, self.flat_when_off, self.exclusive
+            "chatmix = {}\nlock_volume = {}\nclose_rival = {}\nmaster = {}\nflat_when_off = {}\n",
+            self.chatmix, self.lock_volume, self.close_rival, self.master, self.flat_when_off
         );
         for (app, ch) in &self.routes {
             o += &format!("route.{app} = {}\n", NAMES[*ch].to_lowercase());
@@ -148,9 +150,7 @@ impl Config {
                 }
                 "lock_volume" => c.lock_volume = v == "true",
                 "close_rival" => c.close_rival = v == "true",
-                "exclusive" => c.exclusive = v == "true",
                 "flat_when_off" => c.flat_when_off = v == "true",
-                "spare" => c.spare = v.into(),
                 "master" => {
                     if let Some(x) = num(v, 0.0, 1.0) {
                         c.master = x
@@ -284,9 +284,8 @@ mod tests {
         let mut c = Config { chatmix: -0.25, lock_volume: true, close_rival: true, ..Default::default() };
         c.eq[3].bands[4] = Band { on: false, kind: Kind::Notch, freq: 1234.5, gain: 0.0, q: 7.0 };
         c.eq[1].boost = 3.5;
-        (c.volume[2], c.mute[3], c.flat_when_off, c.exclusive) = (0.4, true, true, false);
+        (c.volume[2], c.mute[3], c.flat_when_off) = (0.4, true, true);
         c.set_master(0.9);
-        c.spare = "{0.0.0.00000000}.{abc}".into();
         c.set_route("My Game = 2.exe", 3);
         assert_eq!(Config::parse(&c.text()), c);
     }
