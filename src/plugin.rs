@@ -178,6 +178,7 @@ fn assign(link: &Link, guesses: &[Guess], routes: &[(u32, usize)]) {
     link.fallback.store(if open.all(|c| c == first) { first } else { 0 }, Relaxed);
 }
 
+/// The app's own session is left out: it hears the whole mix, which is as loud as a program that plays alone.
 fn meters(device: &str) -> Result<Vec<(u32, IAudioMeterInformation)>> {
     unsafe {
         let m: IAudioSessionManager2 = crate::route::enumerator()?.GetDevice(&HSTRING::from(device))?.Activate(CLSCTX_ALL, None)?;
@@ -187,6 +188,7 @@ fn meters(device: &str) -> Result<Vec<(u32, IAudioMeterInformation)>> {
                 let s: IAudioSessionControl2 = list.GetSession(i)?.cast()?;
                 Ok((s.GetProcessId().unwrap_or(0), s.cast()?))
             })
+            .filter(|s| !matches!(s, Ok((pid, _)) if *pid == std::process::id()))
             .collect()
     }
 }

@@ -1,7 +1,7 @@
 //! The window: immediate mode on Direct2D. Every paint also records the clickable areas, so
 //! hit-testing, keyboard focus and drawing can never disagree.
 use crate::app::App;
-use crate::config::{Eq, NAMES};
+use crate::config::{Config, Eq, NAMES};
 use crate::dsp::{Band, Coef, Kind, tone_bands, total_db};
 use crate::hid::{Power, Set, State};
 use crate::setup::Installed;
@@ -24,6 +24,7 @@ const RAISED: u32 = 0x29292c;
 const LINE: u32 = 0x303034;
 const HOVER: u32 = 0x3a3a3f; // a raised control under the mouse
 const PICKED: u32 = 0x4c4c52; // the chosen one of several options
+const SOUND: u32 = 0x40311c; // the live sound behind the equalizer: the colour of levels, dimmed to stay behind the curve
 const TEXT: u32 = 0xededee;
 const SECOND: u32 = 0xb0b0b5;
 const MUTED: u32 = 0x8c8c93;
@@ -70,6 +71,8 @@ pub enum Act {
     Flat,
     Tuned,
     Field(usize, u8),
+    /// Noise cancelling, on the base station's screen.
+    Anc,
     FieldSlide(usize),
     CloseRival,
     ReplaceRival,
@@ -82,6 +85,8 @@ enum Drag {
     Across,
     Up,
     Graph,
+    /// A slider's number. It shares the slider's `Act`, and Tab skips it, because typing works on the slider too.
+    Type,
 }
 #[derive(Clone, Copy)]
 struct Hot {
@@ -96,6 +101,30 @@ struct Carry {
     from: (f32, f32),
     /// Where it is now; none until the mouse really moves, so a click stays a click.
     at: Option<(f32, f32)>,
+}
+
+/// A number being typed. shortcut: no caret movement, selection or clipboard, add them if longer text is ever typed.
+struct Edit {
+    act: Act,
+    text: String,
+    /// Still the old number, which the first key replaces.
+    fresh: bool,
+}
+
+/// Everything undo can bring back. The microphone's mute is left out on purpose: a stray Ctrl+Z must not open it.
+#[derive(Clone, PartialEq)]
+struct Snap {
+    cfg: Config,
+    mic: f32,
+    fields: [u8; FIELDS.len()],
+}
+/// One change, and where it was made.
+struct Step {
+    from: Snap,
+    to: Snap,
+    view: (Page, usize, usize),
+    act: Option<Act>,
+    at: Instant,
 }
 
 /// The card of strip `n`: the master, the four channels, the microphone.
@@ -159,6 +188,11 @@ pub struct Ui {
     hover: Option<Act>,
     held: Option<Hot>,
     carry: Option<Carry>,
+    edit: Option<Edit>,
+    /// The state when the mouse button went down.
+    before: Option<Snap>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     /// Wheel movement not yet worth a step.
     roll: f32,
     focus: Option<Act>,
@@ -197,6 +231,15 @@ fn log_pos(v: f32, lo: f32, hi: f32) -> f32 {
 }
 fn log_val(p: f32, lo: f32, hi: f32) -> f32 {
     lo * (hi / lo).powf(p.clamp(0.0, 1.0))
+}
+/// Reads a typed number, with or without its unit. `1.5k` is a frequency too.
+fn parse(act: Act, s: &str) -> Option<f32> {
+    let s = s.trim().to_lowercase().replace('\u{2212}', "-");
+    let kilo = act == Act::Freq && s.contains('k');
+    // whole Hz have no decimals, so there a comma can only group digits
+    let s = if act == Act::Freq && !kilo { s.replace(',', "") } else { s.replace(',', ".") };
+    let n: f32 = s.trim_end_matches(|c: char| c.is_alphabetic() || c == '%' || c == ' ').parse().ok()?;
+    Some(if kilo { n * 1000.0 } else { n })
 }
 fn round_to(v: f32, step: f32) -> f32 {
     (v / step).round() * step
@@ -331,6 +374,26 @@ impl Gfx {
     fn right(&self, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, c: u32) {
         self.text(s, f, r, c, DWRITE_TEXT_ALIGNMENT_TRAILING)
     }
+    /// A smooth shape through `pts`, filled down to `floor`.
+    fn area(&self, pts: &[Vector2], floor: f32, c: u32) -> Result<()> {
+        let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return Ok(()) };
+        unsafe {
+            let path = self.factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.BeginFigure(at(first.x, floor), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(*first);
+            for p in pts.windows(2) {
+                let mid = at((p[0].x + p[1].x) / 2.0, (p[0].y + p[1].y) / 2.0);
+                sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: p[0], point2: mid });
+            }
+            sink.AddLine(*last);
+            sink.AddLine(at(last.x, floor));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.rt.FillGeometry(&path, self.ink(c), None::<&ID2D1Brush>);
+            Ok(())
+        }
+    }
     fn curve(&self, pts: impl Iterator<Item = Vector2>, c: u32, width: f32) -> Result<()> {
         unsafe {
             let path = self.factory.CreatePathGeometry()?;
@@ -370,6 +433,10 @@ impl Ui {
             hover: None,
             held: None,
             carry: None,
+            edit: None,
+            before: None,
+            undo: vec![],
+            redo: vec![],
             roll: 0.0,
             focus: None,
             picked: [None; FIELDS.len()],
@@ -410,7 +477,8 @@ impl Ui {
             Page::Headset => self.headset(&g),
             Page::Settings => self.settings(&g),
         }
-        if let Some(h) = self.focus.and_then(|f| self.hots.iter().find(|h| h.act == f)) {
+        // a number being typed has its own outline
+        if let Some(h) = self.focus.filter(|_| self.edit.is_none()).and_then(|f| self.hots.iter().find(|h| h.act == f)) {
             g.stroke(rect(h.r.left - 2.0, h.r.top - 2.0, h.r.right - h.r.left + 4.0, h.r.bottom - h.r.top + 4.0), 10.0, TEXT, 1.5);
         }
         // a lost target is rebuilt on the next paint
@@ -475,6 +543,25 @@ impl Ui {
         g.dot(x + p * w, y, if over { 8.0 } else { 7.0 }, TEXT);
     }
 
+    /// A slider's number, which can be clicked and typed over. Draw it after the slider, whose area the focus ring takes.
+    fn number(&mut self, g: &Gfx, r: D2D_RECT_F, act: Act, val: &str, c: u32, align: DWRITE_TEXT_ALIGNMENT) {
+        let over = self.hot(r, act, Drag::Type);
+        let inner = rect(r.left + 8.0, r.top, r.right - r.left - 16.0, r.bottom - r.top);
+        if let Some(e) = self.edit.as_ref().filter(|e| e.act == act) {
+            g.fill(r, 6.0, if e.fresh { PICKED } else { BG });
+            g.stroke(r, 6.0, ACCENT, 1.0);
+            g.right(&e.text, &g.mono, inner, TEXT);
+            if !e.fresh {
+                g.line(at(inner.right + 2.0, r.top + 5.0), at(inner.right + 2.0, r.bottom - 5.0), TEXT);
+            }
+            return;
+        }
+        if over {
+            g.fill(r, 6.0, RAISED);
+        }
+        g.text(val, &g.mono, inner, c, align);
+    }
+
     fn segments(&mut self, g: &Gfx, r: D2D_RECT_F, options: &[&str], selected: usize, act: impl Fn(usize) -> Act) {
         g.fill(r, 8.0, RAISED);
         let w = (r.right - r.left - 4.0) / options.len() as f32;
@@ -528,7 +615,12 @@ impl Ui {
         cells(728.0, h.spare);
         // the wheel counts down from 0; its unit is not documented, so none is shown
         g.left(&format!("VOL {}", if h.volume == 0 { "MAX".into() } else { format!("\u{2212}{}", h.volume) }), &g.mono, rect(800.0, 16.0, 72.0, 44.0), TEXT);
-        g.left(["ANC OFF", "TRANSP", "ANC ON"][h.anc.min(2) as usize], &g.mono, rect(874.0, 16.0, 64.0, 44.0), TEXT);
+        let r = rect(868.0, 24.0, 68.0, 28.0);
+        if !self.app.rival {
+            let over = self.hot(r, Act::Anc, Drag::Click);
+            g.fill(r, 6.0, if over { HOVER } else { RAISED });
+        }
+        g.mid(["ANC OFF", "TRANSP", "ANC ON"][self.field(0).min(2) as usize], &g.mono, r, TEXT);
         g.mid(if h.mic_muted { "\u{F781}" } else { "\u{E720}" }, &g.icon, rect(940.0, 16.0, 28.0, 44.0), if h.mic_muted { WARN } else { TEXT });
     }
 
@@ -640,7 +732,8 @@ impl Ui {
             g.line(at(x + 68.0, y), at(x + 84.0, y), MUTED);
 
             let max = if ceiling < 1.0 && v >= ceiling { " max" } else { "" };
-            g.mid(&format!("{:.0}%{max}", v * 100.0), &g.mono, rect(x, 356.0, 152.0, 24.0), if muted { MUTED } else { TEXT });
+            let val = format!("{:.0}%{max}", v * 100.0);
+            self.number(g, rect(x + 36.0, 356.0, 80.0, 24.0), act, &val, if muted { MUTED } else { TEXT }, DWRITE_TEXT_ALIGNMENT_CENTER);
             let r = rect(x + 56.0, 384.0, 40.0, 32.0);
             let over = self.hot(r, mute, Drag::Click);
             g.fill(r, 8.0, if over { HOVER } else { RAISED });
@@ -697,7 +790,17 @@ impl Ui {
         g.left("ChatMix", &g.title, rect(44.0, 560.0, 100.0, 80.0), TEXT);
         g.right("Game", &g.body, rect(140.0, 560.0, 60.0, 80.0), SECOND);
         self.slider(g, 224.0, 600.0, 400.0, Act::ChatMix, 0.5);
-        g.left("Chat", &g.body, rect(648.0, 560.0, 60.0, 80.0), SECOND);
+        g.left("Chat", &g.body, rect(648.0, 560.0, 40.0, 80.0), SECOND);
+        // positive is toward chat, as on the slider
+        let mix = (self.app.cfg.chatmix * 100.0).round();
+        let sign = if mix > 0.0 {
+            "+"
+        } else if mix < 0.0 {
+            "\u{2212}"
+        } else {
+            ""
+        };
+        self.number(g, rect(688.0, 588.0, 64.0, 24.0), Act::ChatMix, &format!("{sign}{:.0}%", mix.abs()), TEXT, DWRITE_TEXT_ALIGNMENT_TRAILING);
         let line = if !self.app.running() {
             "Audio plug-in not running yet"
         } else if self.app.head.power == Power::Off {
@@ -705,7 +808,7 @@ impl Ui {
         } else {
             "Playing to the headset"
         };
-        g.right(line, &g.small, rect(736.0, 560.0, 220.0, 80.0), MUTED);
+        g.right(line, &g.small, rect(764.0, 560.0, 192.0, 80.0), MUTED);
     }
 
     fn equalizer(&mut self, g: &Gfx) {
@@ -717,6 +820,15 @@ impl Ui {
         self.switch(g, 936.0, 86.0, Act::EqOn, e.on);
 
         g.fill(GRAPH, 14.0, CARD);
+        // what the headset plays right now, behind everything
+        let sound = &self.app.spectrum.columns;
+        if sound.iter().any(|h| *h > 0.0) {
+            let (step, tall) = ((GRAPH.right - GRAPH.left) / (sound.len() - 1) as f32, GRAPH.bottom - GRAPH.top);
+            let tops: Vec<Vector2> = sound.iter().enumerate().map(|(i, h)| at(GRAPH.left + i as f32 * step, GRAPH.bottom - h * tall)).collect();
+            let _ = g.area(&tops, GRAPH.bottom, SOUND);
+            // a frame in the window's colour rounds off the corners the shape has filled
+            g.stroke(rect(GRAPH.left - 3.0, GRAPH.top - 3.0, GRAPH.right - GRAPH.left + 6.0, tall + 6.0), 17.0, BG, 6.0);
+        }
         for d in [-12.0, -6.0, 0.0, 6.0, 12.0] {
             g.line(at(GRAPH.left, graph_y(d)), at(GRAPH.right, graph_y(d)), if d == 0.0 { PICKED } else { LINE });
             g.right(
@@ -805,8 +917,12 @@ impl Ui {
     #[allow(clippy::too_many_arguments)] // one call per slider row, each value different
     fn labelled(&mut self, g: &Gfx, x: f32, y: f32, w: f32, act: Act, name: &str, val: &str, from: f32) {
         g.left(name, &g.small, rect(x, y + 8.0, w, 20.0), SECOND);
-        g.right(val, &g.mono, rect(x, y + 8.0, w, 20.0), TEXT);
         self.slider(g, x, y + 44.0, w, act, from);
+        if act == Act::Gain && !self.app.cfg.eq[self.channel].bands[self.point].kind.has_gain() {
+            g.right(val, &g.mono, rect(x, y + 6.0, w, 24.0), MUTED);
+        } else {
+            self.number(g, rect(x + w - 80.0, y + 6.0, 88.0, 24.0), act, val, TEXT, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
     }
 
     fn field(&self, i: usize) -> u8 {
@@ -843,7 +959,7 @@ impl Ui {
             }
             if f.options.is_empty() {
                 self.slider(g, x + 180.0, y + 18.0, 224.0, Act::FieldSlide(i), 0.0);
-                g.right(&v.to_string(), &g.mono, rect(x + 412.0, y, 36.0, 36.0), TEXT);
+                self.number(g, rect(x + 412.0, y + 6.0, 44.0, 24.0), Act::FieldSlide(i), &v.to_string(), TEXT, DWRITE_TEXT_ALIGNMENT_TRAILING);
             } else {
                 self.segments(g, rect(x + 180.0, y, 268.0, 36.0), f.options, v as usize, |n| Act::Field(i, n as u8));
             }
@@ -914,35 +1030,183 @@ impl Ui {
         }
     }
 
+    /// Takes a slider position 0..1.
     fn set_value(&mut self, act: Act, p: f32) {
         let p = p.clamp(0.0, 1.0);
         // plus/minus sliders catch at zero
-        let sym = |p: f32| {
-            let v = round_to(p * 24.0 - 12.0, 0.1);
-            if v.abs() < 0.25 { 0.0 } else { v }
-        };
+        let catch = |v: f32, near: f32| if v.abs() < near { 0.0 } else { v };
+        self.put(
+            act,
+            match act {
+                Act::ChatMix => catch(p * 200.0 - 100.0, 3.0),
+                Act::Freq => log_val(p, 20.0, 20_000.0),
+                Act::Gain | Act::Tone(_) => catch(p * 24.0 - 12.0, 0.25),
+                Act::Q => log_val(p, 0.5, 10.0),
+                Act::Boost => p * 12.0,
+                Act::FieldSlide(_) => p * 9.0 + 1.0,
+                _ => p * 100.0,
+            },
+        );
+    }
+
+    /// Takes a number in the unit on screen: percent, Hz, dB, Q or a step.
+    fn put(&mut self, act: Act, v: f32) {
+        let part = (v.round() / 100.0).clamp(0.0, 1.0);
+        let gain = round_to(v.clamp(-12.0, 12.0), 0.1);
         let (ch, pt) = (self.channel, self.point);
         let e = &mut self.app.cfg.eq[ch];
         match act {
-            Act::Fader(c) => return self.app.set_volume(c, round_to(p, 0.01)),
-            Act::Mic => return self.app.set_mic_volume(round_to(p, 0.01)),
+            Act::Fader(c) => return self.app.set_volume(c, part),
+            Act::Mic => return self.app.set_mic_volume(part),
             Act::Master if self.app.cfg.lock_volume => return,
-            Act::Master => return self.app.set_master(round_to(p, 0.01)),
-            Act::ChatMix => {
-                let v = p * 2.0 - 1.0;
-                return self.app.set_chatmix(if v.abs() < 0.03 { 0.0 } else { round_to(v, 0.01) });
-            }
-            Act::Freq => e.bands[pt].freq = log_val(p, 20.0, 20_000.0).round(),
+            Act::Master => return self.app.set_master(part),
+            Act::ChatMix => return self.app.set_chatmix((v.round() / 100.0).clamp(-1.0, 1.0)),
+            Act::Freq => e.bands[pt].freq = v.clamp(20.0, 20_000.0).round(),
             Act::Gain if !e.bands[pt].kind.has_gain() => return,
-            Act::Gain => e.bands[pt].gain = sym(p),
-            Act::Q => e.bands[pt].q = round_to(log_val(p, 0.5, 10.0), 0.01),
-            Act::Tone(i) => e.tone[i] = sym(p),
-            Act::Boost => e.boost = round_to(p * 12.0, 0.1),
-            Act::Level => e.level = round_to(p, 0.01),
-            Act::FieldSlide(i) => return self.pick(i, (p * 9.0).round() as u8 + 1),
+            Act::Gain => e.bands[pt].gain = gain,
+            Act::Q => e.bands[pt].q = round_to(v.clamp(0.5, 10.0), 0.01),
+            Act::Tone(i) => e.tone[i] = gain,
+            Act::Boost => e.boost = gain.max(0.0),
+            Act::Level => e.level = part,
+            Act::FieldSlide(i) => return self.pick(i, v.round().clamp(1.0, 10.0) as u8),
             _ => return,
         }
         self.app.apply();
+    }
+
+    /// The number to start typing from, in the unit `put` takes.
+    fn plain(&self, act: Act) -> String {
+        let e = &self.app.cfg.eq[self.channel];
+        let b = &e.bands[self.point];
+        match act {
+            Act::ChatMix => format!("{:.0}", self.app.cfg.chatmix * 100.0),
+            Act::Freq => format!("{:.0}", b.freq),
+            Act::Gain => format!("{:.1}", b.gain),
+            Act::Q => format!("{:.2}", b.q),
+            Act::Tone(i) => format!("{:.1}", e.tone[i]),
+            Act::Boost => format!("{:.1}", e.boost),
+            Act::FieldSlide(i) => self.field(i).to_string(),
+            _ => format!("{:.0}", self.value(act) * 100.0),
+        }
+    }
+
+    // ---- typing a number ----
+
+    fn edit(&mut self, act: Act) {
+        let fixed = match act {
+            Act::Gain => !self.app.cfg.eq[self.channel].bands[self.point].kind.has_gain(),
+            Act::Master => self.app.cfg.lock_volume,
+            _ => false,
+        };
+        if !fixed {
+            self.edit = Some(Edit { act, text: self.plain(act), fresh: true });
+        }
+    }
+    /// Takes over what was typed. Something that is no number changes nothing.
+    pub fn finish(&mut self) {
+        let Some(e) = self.edit.take().filter(|e| !e.fresh) else { return };
+        if let Some(v) = parse(e.act, &e.text) {
+            let from = self.snap();
+            self.put(e.act, v);
+            self.record(from, None);
+        }
+    }
+    /// A character from the keyboard. On a focused slider, a number starts typing.
+    pub fn typed(&mut self, c: char) {
+        const BACKSPACE: char = '\u{8}';
+        if self.edit.is_none()
+            && (c.is_ascii_digit() || "+-.,".contains(c))
+            && let Some(h) = self.hots.iter().find(|h| Some(h.act) == self.focus && matches!(h.drag, Drag::Across | Drag::Up))
+        {
+            self.edit(h.act);
+        }
+        let Some(e) = &mut self.edit else { return };
+        // as much as its box can show
+        let room = match e.act {
+            Act::FieldSlide(_) => 3,
+            Act::ChatMix => 6,
+            _ => 8,
+        };
+        if c != BACKSPACE && c.is_control() {
+            return;
+        }
+        if std::mem::take(&mut e.fresh) {
+            e.text.clear();
+        }
+        if c == BACKSPACE {
+            e.text.pop();
+        } else if e.text.chars().count() < room {
+            e.text.push(c);
+        }
+    }
+
+    // ---- undo ----
+
+    fn snap(&self) -> Snap {
+        Snap { cfg: self.app.cfg.clone(), mic: self.app.mic_volume, fields: std::array::from_fn(|i| self.field(i)) }
+    }
+    /// Remembers what changed since `from`. Quick steps on one control, as from the wheel, count as one.
+    fn record(&mut self, from: Snap, act: Option<Act>) {
+        let to = self.snap();
+        if from == to {
+            return;
+        }
+        self.redo.clear();
+        let view = (self.page, self.channel, self.point);
+        if let Some(last) = self.undo.last_mut()
+            && act.is_some()
+            && last.act == act
+            && last.view == view
+            && last.at.elapsed() < Duration::from_secs(1)
+            && last.to == from
+        {
+            (last.to, last.at) = (to, Instant::now());
+            if last.from == last.to {
+                self.undo.pop();
+            }
+            return;
+        }
+        if self.undo.len() == 100 {
+            self.undo.remove(0);
+        }
+        self.undo.push(Step { from, to, view, act, at: Instant::now() });
+    }
+    /// Takes back the last change, or repeats the last one taken back, and shows where it happened.
+    pub fn undo(&mut self, again: bool) {
+        if self.edit.take().is_some() || self.before.is_some() {
+            return; // only drops what was being typed; and never pulls a value from under the mouse
+        }
+        let Some(s) = (if again { self.redo.pop() } else { self.undo.pop() }) else { return };
+        let (from, to) = if again { (&s.from, &s.to) } else { (&s.to, &s.from) };
+        self.app.redo(&from.cfg, &to.cfg);
+        // Windows rounds the microphone's volume a little
+        if from.mic != to.mic && (self.app.mic_volume - from.mic).abs() < 0.01 {
+            self.app.set_mic_volume(to.mic);
+        }
+        for i in (0..FIELDS.len()).filter(|i| from.fields[*i] != to.fields[*i]) {
+            if self.field(i) == from.fields[i] {
+                self.pick(i, to.fields[i]);
+            }
+        }
+        (self.page, self.channel, self.point) = s.view;
+        self.focus = None;
+        if again { &mut self.undo } else { &mut self.redo }.push(Step { act: None, ..s });
+    }
+    /// A change that does not come from the window. In the middle of a drag it must not become part of the drag's step.
+    pub fn outside(&mut self, f: impl FnOnce(&mut App)) {
+        let old = self.app.cfg.clone();
+        f(&mut self.app);
+        if let Some(b) = &mut self.before {
+            b.cfg.redo(&old, &self.app.cfg);
+        }
+    }
+    pub fn send_app(&mut self, name: &str, channel: usize) {
+        if self.app.cfg.route(name) == channel {
+            return;
+        }
+        let from = self.snap();
+        self.app.send_app(name, channel);
+        self.record(from, None);
     }
 
     fn pick(&mut self, i: usize, v: u8) {
@@ -1000,6 +1264,10 @@ impl Ui {
                 self.pick(i, v);
                 return After::Nothing;
             }
+            Act::Anc => {
+                self.pick(0, (self.field(0) + 1) % 3);
+                return After::Nothing;
+            }
             Act::CloseRival => {
                 self.app.close_rival();
                 return After::Nothing;
@@ -1038,7 +1306,7 @@ impl Ui {
 
     fn drag_to(&mut self, h: Hot, x: f32, y: f32) {
         match h.drag {
-            Drag::Click => {}
+            Drag::Click | Drag::Type => {}
             Drag::Across => self.set_value(h.act, (x - self.grab.0 - h.r.left - 8.0) / (h.r.right - h.r.left - 16.0)),
             Drag::Up => self.set_value(h.act, 1.0 - (y - self.grab.1 - h.r.top - 12.0) / (h.r.bottom - h.r.top - 24.0)),
             Drag::Graph => {
@@ -1051,10 +1319,21 @@ impl Ui {
     }
 
     pub fn down(&mut self, x: f32, y: f32) -> After {
+        let hit = self.find(x, y);
+        if hit.is_some_and(|h| h.drag == Drag::Type && self.edit.as_ref().is_some_and(|e| e.act == h.act)) {
+            return After::Nothing; // a click into the number being typed
+        }
+        self.finish();
         self.focus = None;
-        let Some(h) = self.find(x, y) else { return After::Nothing };
+        let Some(h) = hit else { return After::Nothing };
+        if h.drag == Drag::Type {
+            self.edit(h.act);
+            return After::Nothing;
+        }
+        self.before = Some(self.snap());
         if let Act::Point(i) = h.act {
             if i == usize::MAX {
+                self.before = None;
                 return After::Nothing;
             } // empty graph area
             self.point = i; // the point moves only once the mouse does
@@ -1097,6 +1376,11 @@ impl Ui {
         std::mem::replace(&mut self.hover, over) != over
     }
     pub fn up(&mut self, x: f32, y: f32) -> After {
+        let r = self.release(x, y);
+        self.cancel();
+        r
+    }
+    fn release(&mut self, x: f32, y: f32) -> After {
         let held = self.held.take();
         let carry = self.carry.take();
         if let Some(Carry { app, at: Some(_), .. }) = carry {
@@ -1116,13 +1400,19 @@ impl Ui {
     /// The mouse was taken away mid-press, or Escape was pressed: nothing is dropped.
     pub fn cancel(&mut self) {
         (self.held, self.carry) = (None, None);
+        if let Some(from) = self.before.take() {
+            self.record(from, None); // where a drag has got to stays
+        }
     }
     pub fn leave(&mut self) {
         self.hover = None;
     }
     /// Double-click puts a control back to its neutral value.
     pub fn reset_at(&mut self, x: f32, y: f32) {
-        match self.find(x, y).map(|h| h.act) {
+        let act = self.find(x, y).filter(|h| h.drag != Drag::Type).map(|h| h.act);
+        self.finish();
+        let from = self.snap();
+        match act {
             Some(a @ (Act::ChatMix | Act::Gain | Act::Tone(_))) => self.set_value(a, 0.5),
             Some(a @ (Act::Boost | Act::Level)) => self.set_value(a, 0.0),
             Some(Act::Point(i)) if i != usize::MAX => {
@@ -1131,8 +1421,10 @@ impl Ui {
             }
             _ => {
                 self.down(x, y);
+                return;
             }
         }
+        self.record(from, None);
     }
     pub fn wheel(&mut self, x: f32, y: f32, clicks: f32) {
         // touchpads send fractions of a notch, too small to survive the rounding of the values
@@ -1142,32 +1434,59 @@ impl Ui {
         if clicks == 0.0 {
             return;
         }
-        match self.find(x, y) {
+        self.finish();
+        let (from, h) = (self.snap(), self.find(x, y));
+        match h {
             Some(Hot { act: Act::Point(i), .. }) if i != usize::MAX => {
                 self.point = i;
                 let q = self.value(Act::Q);
                 self.set_value(Act::Q, q + clicks * 0.04)
             }
-            Some(h) if matches!(h.drag, Drag::Across | Drag::Up) => {
+            Some(h) if matches!(h.drag, Drag::Across | Drag::Up | Drag::Type) => {
                 let step = if matches!(h.act, Act::FieldSlide(_)) { 1.0 / 9.0 } else { 0.02 };
                 let v = self.value(h.act);
                 self.set_value(h.act, v + clicks * step)
             }
             _ => {}
         }
+        if self.before.is_none() {
+            self.record(from, h.map(|h| h.act)); // or it belongs to the drag it happened in
+        }
     }
     /// The control the keyboard is on; none once the mouse has been used.
     pub fn focused(&self) -> Option<D2D_RECT_F> {
         self.hots.iter().find(|h| Some(h.act) == self.focus).map(|h| h.r)
     }
-    /// Tab moves, Space or Enter presses, arrows change the focused control.
+    /// Tab moves, Space or Enter presses, arrows change the focused control, and Enter or a digit types its number.
     pub fn key(&mut self, key: u16, shift: bool) -> After {
+        if let Some(e) = &mut self.edit {
+            match key {
+                0x1b => self.edit = None,
+                0x2e => (e.text, e.fresh) = (String::new(), false),
+                0x0d => self.finish(),
+                0x09 => {
+                    self.focus = Some(e.act);
+                    self.finish();
+                    return self.press(key, shift);
+                }
+                _ => {}
+            }
+            return After::Nothing;
+        }
+        let from = self.snap();
+        let r = self.press(key, shift);
+        if self.before.is_none() {
+            self.record(from, self.focus.filter(|_| (0x25..=0x28).contains(&key)));
+        }
+        r
+    }
+    fn press(&mut self, key: u16, shift: bool) -> After {
         const TAB: u16 = 9;
         if key == 0x1b {
             self.cancel();
             return After::Nothing;
         }
-        let stops: Vec<Hot> = self.hots.iter().filter(|h| h.act != Act::Point(usize::MAX)).copied().collect();
+        let stops: Vec<Hot> = self.hots.iter().filter(|h| h.act != Act::Point(usize::MAX) && h.drag != Drag::Type).copied().collect();
         if stops.is_empty() {
             return After::Nothing;
         }
@@ -1197,6 +1516,10 @@ impl Ui {
             0x26 => (0.0, 1.0),
             0x28 => (0.0, -1.0),
             0x20 | 0x0d if h.drag == Drag::Click => return self.click(h.act),
+            0x0d if h.drag != Drag::Graph => {
+                self.edit(h.act);
+                return After::Nothing;
+            }
             _ => return After::Nothing,
         };
         if h.drag == Drag::Graph {
@@ -1255,6 +1578,11 @@ mod tests {
         app.cfg.volume = [0.85, 1.0, 0.7, 1.0];
         app.peaks = [0.32, 0.06, 0.2, 0.0];
         app.mic_peak = 0.1;
+        // music, roughly: strong bass, less and less treble, and notes on top
+        app.spectrum.columns = std::array::from_fn(|i| {
+            let x = i as f32;
+            (0.62 - x * 0.0042 + 0.07 * (x * 0.55).sin() + 0.05 * (x * 1.3).sin()) * (x / 8.0).min(1.0) * ((96.0 - x) / 14.0).min(1.0)
+        });
         app.apps = [("eldenring", 0), ("Discord", 1), ("Spotify", 2), ("brave", 2), ("vlc", 2), ("firefox", 2)]
             .map(|(n, c)| Row { name: n.into(), channel: c })
             .to_vec();
@@ -1383,6 +1711,240 @@ mod tests {
         assert!((ui.app.cfg.master - 0.3).abs() < 1e-6);
         assert!(matches!(press(&mut ui, Act::App(1)), After::AppMenu(1)));
         assert!(matches!(press(&mut ui, Act::More(2)), After::MoreMenu(2)), "programs that do not fit stay reachable");
+    }
+
+    fn click_on(ui: &mut Ui, act: Act, drag: Drag) {
+        draw(ui);
+        let r = ui.hots.iter().find(|h| h.act == act && h.drag == drag).unwrap_or_else(|| panic!("{act:?}")).r;
+        ui.down(r.left + 5.0, r.top + 5.0);
+        ui.up(r.left + 5.0, r.top + 5.0);
+    }
+    fn type_in(ui: &mut Ui, act: Act, text: &str) {
+        click_on(ui, act, Drag::Type);
+        text.chars().for_each(|c| ui.typed(c));
+        ui.key(0x0d, false);
+    }
+
+    #[test]
+    fn every_slider_takes_a_typed_number() {
+        let mut ui = demo();
+        for (page, _) in PAGES {
+            ui.page = page;
+            draw(&mut ui);
+            let sliders: Vec<Act> = ui.hots.iter().filter(|h| matches!(h.drag, Drag::Across | Drag::Up)).map(|h| h.act).collect();
+            for act in sliders {
+                let (text, shown) = match act {
+                    Act::Freq => ("1.5k", "1500"),
+                    Act::Gain | Act::Tone(_) => ("-3,2 dB", "-3.2"),
+                    Act::Q => ("2.25", "2.25"),
+                    Act::Boost => ("0.2", "0.2"),
+                    Act::FieldSlide(_) => ("7", "7"),
+                    _ => ("37%", "37"),
+                };
+                type_in(&mut ui, act, text);
+                assert_eq!(ui.plain(act), shown, "{act:?}");
+                type_in(&mut ui, act, "abc");
+                click_on(&mut ui, act, Drag::Type);
+                ui.typed('9');
+                ui.key(0x1b, false);
+                assert_eq!(ui.plain(act), shown, "{act:?}: neither letters nor Escape change it");
+            }
+        }
+    }
+
+    #[test]
+    fn typed_numbers_stay_in_range() {
+        let mut ui = demo();
+        ui.page = Page::Equalizer;
+        for (act, text, shown) in [
+            (Act::Freq, "99999", "20000"),
+            (Act::Freq, "1,500", "1500"),
+            (Act::Freq, "-5", "20"),
+            (Act::Gain, "90", "12.0"),
+            (Act::Gain, "0.2", "0.2"),
+            (Act::Gain, "\u{2212}2.5", "-2.5"),
+            (Act::Q, "0", "0.50"),
+            (Act::Level, "1e30", "100"),
+            (Act::Boost, "nan", "0.0"),
+            (Act::Boost, "-4", "0.0"),
+        ] {
+            type_in(&mut ui, act, text);
+            assert_eq!(ui.plain(act), shown, "{act:?} {text}");
+        }
+    }
+
+    #[test]
+    fn a_click_elsewhere_or_tab_keeps_the_typed_number() {
+        let mut ui = demo();
+        ui.page = Page::Equalizer;
+        click_on(&mut ui, Act::Freq, Drag::Type);
+        "44x".chars().for_each(|c| ui.typed(c));
+        ui.typed('\u{8}');
+        ui.typed('0');
+        click_on(&mut ui, Act::Channel(1), Drag::Click);
+        assert_eq!((ui.app.cfg.eq[0].bands[0].freq, ui.channel), (440.0, 1), "and it belongs to the channel it was typed on");
+        ui.channel = 0;
+        click_on(&mut ui, Act::Freq, Drag::Type);
+        "500".chars().for_each(|c| ui.typed(c));
+        ui.key(9, false);
+        assert_eq!((ui.app.cfg.eq[0].bands[0].freq, ui.focus), (500.0, Some(Act::Gain)));
+        // on a slider reached by keyboard, a digit starts typing
+        "-6".chars().for_each(|c| ui.typed(c));
+        ui.key(0x0d, false);
+        assert_eq!(ui.app.cfg.eq[0].bands[0].gain, -6.0);
+    }
+
+    #[test]
+    fn undo_and_redo_walk_through_the_changes() {
+        let mut ui = demo();
+        let start = ui.app.cfg.clone();
+        type_in(&mut ui, Act::Fader(2), "20");
+        ui.page = Page::Equalizer;
+        ui.channel = 1;
+        draw(&mut ui);
+        let b = ui.app.cfg.eq[1].bands[4];
+        ui.down(graph_x(b.freq), graph_y(b.gain));
+        for i in 1..20 {
+            ui.moved(graph_x(b.freq + i as f32 * 20.0), graph_y(4.0));
+        }
+        ui.undo(false);
+        assert_ne!(ui.app.cfg.eq[1].bands[4], b, "not while the mouse holds the point");
+        ui.up(0.0, 0.0);
+        click_on(&mut ui, Act::Flat, Drag::Click);
+        ui.send_app("Discord", 3);
+        let end = ui.app.cfg.clone();
+        ui.page = Page::Settings;
+        ui.undo(false);
+        assert_eq!((ui.app.cfg.route("discord"), ui.app.apps[1].channel, ui.page), (1, 1, Page::Equalizer), "and shows the page it happened on");
+        ui.undo(false);
+        ui.undo(false);
+        assert_eq!(ui.app.cfg.eq, start.eq, "a whole drag is one step");
+        ui.undo(false);
+        assert_eq!((&ui.app.cfg, ui.page), (&start, Page::Mixer));
+        ui.undo(false);
+        for _ in 0..5 {
+            ui.undo(true);
+        }
+        assert_eq!(ui.app.cfg, end);
+        ui.undo(false);
+        type_in(&mut ui, Act::Freq, "100");
+        let now = ui.app.cfg.clone();
+        ui.undo(true);
+        assert_eq!(ui.app.cfg, now, "a new change ends what can be repeated");
+    }
+
+    #[test]
+    fn undo_leaves_volume_keys_and_the_dial_alone() {
+        let mut ui = demo();
+        ui.page = Page::Equalizer;
+        type_in(&mut ui, Act::Tone(0), "5");
+        for _ in 0..30 {
+            ui.app.volume_key(-1);
+        }
+        ui.app.cfg.chatmix = 0.5;
+        let quiet = ui.app.cfg.volume;
+        ui.undo(false);
+        assert_eq!((ui.app.cfg.eq[0].tone[0], ui.app.cfg.master, ui.app.cfg.volume, ui.app.cfg.chatmix), (2.0, 0.4, quiet, 0.5), "no sudden loudness");
+    }
+
+    #[test]
+    fn undo_never_overrides_what_was_changed_outside_since() {
+        let quieter = |ui: &mut Ui, n: u32| (0..n).for_each(|_| ui.outside(|a| a.volume_key(-1)));
+        for again in [false, true] {
+            let mut ui = demo();
+            type_in(&mut ui, Act::Master, "60");
+            if again {
+                ui.undo(false);
+            }
+            quieter(&mut ui, 20);
+            let now = ui.app.cfg.clone();
+            ui.undo(again);
+            assert_eq!(ui.app.cfg, now, "redo: {again}");
+        }
+        let mut ui = demo();
+        type_in(&mut ui, Act::ChatMix, "30");
+        ui.outside(|a| a.cfg.chatmix = -0.8);
+        ui.undo(false);
+        assert_eq!(ui.app.cfg.chatmix, -0.8);
+        // unlocked in the window, then turned down
+        ui.outside(|a| a.toggle_lock());
+        click_on(&mut ui, Act::Lock, Drag::Click);
+        quieter(&mut ui, 45);
+        ui.undo(false);
+        assert!((ui.app.cfg.master - 0.1).abs() < 1e-6 && !ui.app.cfg.lock_volume);
+        // in the middle of a drag
+        ui = demo();
+        ui.page = Page::Equalizer;
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Tone(1)).unwrap().r;
+        ui.down(r.right - 20.0, r.top + 12.0);
+        quieter(&mut ui, 30);
+        ui.up(0.0, 0.0);
+        ui.undo(false);
+        assert_eq!((ui.app.cfg.master, ui.app.cfg.eq[0].tone[1]), (0.4, 0.0));
+        // the base station's own menu
+        ui = demo();
+        ui.page = Page::Headset;
+        click_on(&mut ui, Act::Field(2, 1), Drag::Click);
+        ui.app.head.sidetone = 3;
+        ui.undo(false);
+        assert_eq!(ui.field(2), 3);
+    }
+
+    #[test]
+    fn steps_that_change_nothing_are_not_kept() {
+        let mut ui = demo();
+        ui.send_app("Discord", 1);
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Fader(2)).unwrap().r;
+        let wheel = |ui: &mut Ui, n| ui.wheel(r.left + 5.0, r.top + 5.0, n);
+        wheel(&mut ui, -1.0);
+        wheel(&mut ui, 1.0);
+        assert!(ui.undo.is_empty());
+        ui.page = Page::Equalizer;
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Tone(0)).unwrap().r;
+        for c in [0, 1] {
+            ui.channel = c;
+            ui.wheel(r.left + 5.0, r.top + 5.0, 1.0);
+        }
+        assert_eq!(ui.undo.len(), 2, "two channels are two steps");
+        click_on(&mut ui, Act::Freq, Drag::Type);
+        ui.typed('1');
+        click_on(&mut ui, Act::Freq, Drag::Type);
+        assert!(ui.edit.as_ref().is_some_and(|e| e.text == "1"), "a click into the field keeps typing");
+        ui.finish();
+        ui.page = Page::Mixer;
+        ui.app.toggle_lock();
+        click_on(&mut ui, Act::Master, Drag::Type);
+        assert!(ui.edit.is_none(), "a locked master takes no number");
+    }
+
+    #[test]
+    fn a_turn_of_the_wheel_is_one_undo_step() {
+        let mut ui = demo();
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Fader(2)).unwrap().r;
+        for _ in 0..5 {
+            ui.wheel(r.left + 5.0, r.top + 5.0, -1.0);
+        }
+        ui.undo(false);
+        assert!((ui.app.cfg.volume[2] - 0.7).abs() < 1e-6 && ui.undo.is_empty());
+    }
+
+    #[test]
+    fn noise_cancelling_changes_from_the_status_screen() {
+        let mut ui = demo();
+        for (page, want) in [(Page::Mixer, 0), (Page::Equalizer, 1), (Page::Headset, 2)] {
+            ui.page = page;
+            click_on(&mut ui, Act::Anc, Drag::Click);
+            assert_eq!(ui.field(0), want);
+        }
+        ui.undo(false);
+        assert_eq!(ui.field(0), 1);
+        ui.app.rival = true;
+        draw(&mut ui);
+        assert!(!ui.hots.iter().any(|h| h.act == Act::Anc), "the other software owns the headset");
     }
 
     #[test]

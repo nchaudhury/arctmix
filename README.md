@@ -13,8 +13,10 @@ One portable exe under 1 MB, written in Rust. No installer, no kernel driver, no
 - **Program routing**: every program that makes sound is listed under a channel. Drag it to another channel, or click it to pick one, and the choice is remembered. A full channel keeps the rest behind "more", which you click. New programs are sorted by name: Discord to Chat, browsers and Spotify to Media, everything else to Game
 - **Master as a ceiling**: turning it down takes louder channels down with it; turning it up leaves them where they are
 - **Lock volume at 100%**: sets the master and all channels to 100%, and volume keys and other programs cannot change it
-- **10-point parametric EQ** per channel, plus bass, voice, treble, volume boost and smart volume
-- **Headset settings**: noise cancelling and transparency, sidetone, gain, microphone level, mute light, auto power-off, wireless mode, output, screen and Bluetooth options
+- **10-point parametric EQ** per channel, plus bass, voice, treble, volume boost and smart volume. While the plug-in runs and sound plays, the live spectrum moves behind the curve. It shows the whole mix after the EQ, not just the channel you are editing
+- **Type any value**: click the number next to a slider, or move to the slider with Tab and type
+- **Undo and redo** with Ctrl+Z and Ctrl+Y, for everything except the master and microphone mute, start with Windows and the plug-in
+- **Headset settings**: noise cancelling and transparency, sidetone, gain, microphone level, mute light, auto power-off, wireless mode, output, screen and Bluetooth options. The ANC status at the top right of every page is a button too: it switches between off, transparency and on
 - **Tray icon** that shows the headset battery percentage, with quick noise cancelling controls. Click it to open the window, and again to hide it
 - Starts with Windows, and reconnects after sleep
 
