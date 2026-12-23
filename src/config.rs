@@ -83,6 +83,8 @@ pub struct Config {
     pub lock_volume: bool,
     /// Close the other vendor's software whenever this app starts, so the two never fight over the headset.
     pub close_rival: bool,
+    /// Replace the exe when GitHub has a newer release.
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -97,6 +99,7 @@ impl Default for Config {
             chatmix: 0.0,
             lock_volume: false,
             close_rival: false,
+            auto_update: true,
         }
     }
 }
@@ -119,8 +122,8 @@ impl Config {
 
     fn text(&self) -> String {
         let mut o = format!(
-            "chatmix = {}\nlock_volume = {}\nclose_rival = {}\nmaster = {}\nflat_when_off = {}\n",
-            self.chatmix, self.lock_volume, self.close_rival, self.master, self.flat_when_off
+            "chatmix = {}\nlock_volume = {}\nclose_rival = {}\nauto_update = {}\nmaster = {}\nflat_when_off = {}\n",
+            self.chatmix, self.lock_volume, self.close_rival, self.auto_update, self.master, self.flat_when_off
         );
         for (app, ch) in &self.routes {
             o += &format!("route.{app} = {}\n", NAMES[*ch].to_lowercase());
@@ -153,6 +156,7 @@ impl Config {
                 }
                 "lock_volume" => c.lock_volume = v == "true",
                 "close_rival" => c.close_rival = v == "true",
+                "auto_update" => c.auto_update = v == "true",
                 "flat_when_off" => c.flat_when_off = v == "true",
                 "master" => {
                     if let Some(x) = num(v, 0.0, 1.0) {
@@ -239,6 +243,7 @@ impl Config {
             one(&mut self.lock_volume, &from.lock_volume, &to.lock_volume);
         }
         one(&mut self.close_rival, &from.close_rival, &to.close_rival);
+        one(&mut self.auto_update, &from.auto_update, &to.auto_update);
         // the lock may have been set from the tray since
         self.set_master(if self.lock_volume { 1.0 } else { self.master });
     }
@@ -311,7 +316,7 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        let mut c = Config { chatmix: -0.25, lock_volume: true, close_rival: true, ..Default::default() };
+        let mut c = Config { chatmix: -0.25, lock_volume: true, close_rival: true, auto_update: false, ..Default::default() };
         c.eq[3].bands[4] = Band { on: false, kind: Kind::Notch, freq: 1234.5, gain: 0.0, q: 7.0 };
         (c.eq[1].boost, c.eq[2].boost) = (3.5, -5.8);
         (c.volume[2], c.mute[3], c.flat_when_off) = (0.4, true, true);

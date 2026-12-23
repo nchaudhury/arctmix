@@ -6,6 +6,7 @@ use crate::dsp::{Band, Coef, Kind, tone_bands, total_db};
 use crate::hid::{Power, Set, State};
 use crate::preset;
 use crate::setup::Installed;
+use crate::update::State as Update;
 use windows::Win32::{
     Foundation::*,
     Graphics::{Direct2D::Common::*, Direct2D::*, DirectWrite::*, Dxgi::Common::*},
@@ -80,6 +81,9 @@ pub enum Act {
     CloseRival,
     ReplaceRival,
     Autostart,
+    AutoUpdate,
+    /// Close this version and start the new one.
+    Restart,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -465,6 +469,7 @@ pub enum After {
     Presets,
     /// Install or remove the plug-in, with admin rights.
     Plugin,
+    Restart,
 }
 
 impl Ui {
@@ -1049,6 +1054,12 @@ impl Ui {
 
     fn settings(&mut self, g: &Gfx) {
         let (state, button) = self.plugin();
+        let update = match &self.app.update {
+            Update::Current => "Looks on GitHub once a day. A new version replaces this one and runs from the next start on".into(),
+            Update::Ready(v) => format!("Version {v} is in place and runs from the next start on"),
+            Update::Failed => "The last try did not work. Trying again within the hour".into(),
+            Update::Stuck(v) => format!("Version {v} is out, but this folder does not allow changes. Download it from GitHub, or move the app"),
+        };
         let rows = [
             (Act::Plugin, "Audio plug-in", state, false),
             (Act::Autostart, "Start with Windows", "Opens in the tray when you sign in", self.app.autostart),
@@ -1065,22 +1076,26 @@ impl Ui {
                 self.app.cfg.flat_when_off,
             ),
             (Act::ReplaceRival, "Close other headset software at startup", "Such software would overwrite the headset's settings", self.app.cfg.close_rival),
+            (Act::AutoUpdate, "Update automatically", &update, self.app.cfg.auto_update),
         ];
-        g.fill(rect(24.0, 80.0, 952.0, 400.0), 14.0, CARD);
+        g.fill(rect(24.0, 80.0, 952.0, 408.0), 14.0, CARD);
         for (i, (act, title, help, on)) in rows.into_iter().enumerate() {
-            let y = 80.0 + i as f32 * 80.0;
-            g.left(title, &g.title, rect(44.0, y + 16.0, 700.0, 24.0), TEXT);
-            g.left(help, &g.small, rect(44.0, y + 42.0, 800.0, 20.0), MUTED);
+            let y = 80.0 + i as f32 * 68.0;
+            g.left(title, &g.title, rect(44.0, y + 10.0, 700.0, 24.0), TEXT);
+            g.left(help, &g.small, rect(44.0, y + 36.0, 800.0, 20.0), MUTED);
             if act != Act::Plugin {
-                self.switch(g, 916.0, y + 28.0, act, on);
+                self.switch(g, 916.0, y + 22.0, act, on);
             } else if let Some(label) = button {
-                self.button(g, rect(816.0, y + 24.0, 140.0, 32.0), label, act, false);
+                self.button(g, rect(816.0, y + 18.0, 140.0, 32.0), label, act, false);
+            }
+            if act == Act::AutoUpdate && matches!(self.app.update, Update::Ready(_)) {
+                self.button(g, rect(760.0, y + 18.0, 140.0, 32.0), "Restart now", Act::Restart, false);
             }
             if i > 0 {
                 g.line(at(44.0, y), at(956.0, y), LINE);
             }
         }
-        g.left(&format!("Arct*Mix {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 488.0, 100.0, 20.0), MUTED);
+        g.left(&format!("Arct*Mix {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 494.0, 100.0, 20.0), MUTED);
         self.notice(g, 520.0);
     }
 
@@ -1385,6 +1400,11 @@ impl Ui {
                 self.app.set_autostart(on);
                 return After::Nothing;
             }
+            Act::AutoUpdate => {
+                self.app.toggle_updates();
+                return After::Nothing;
+            }
+            Act::Restart => return After::Restart,
             Act::EqOn => e.on ^= true,
             Act::PointOn => e.bands[pt].on ^= true,
             Act::PointKind => {
@@ -1785,6 +1805,19 @@ mod tests {
             let c = hue(log_val(i as f32 / 100.0, 20.0, 20_000.0));
             assert!((lum(c) + 0.05) / (lum(ON_ACCENT) + 0.05) >= 4.5, "{c:06x}");
         }
+    }
+
+    #[test]
+    fn a_restart_is_offered_only_for_a_version_in_place() {
+        let mut ui = demo();
+        ui.page = Page::Settings;
+        let v = || "9.0.0".to_string();
+        for state in [Update::Current, Update::Failed, Update::Stuck(v()), Update::Ready(v())] {
+            ui.app.update = state.clone();
+            draw(&mut ui);
+            assert_eq!(ui.hots.iter().any(|h| h.act == Act::Restart), state == Update::Ready(v()), "{state:?}");
+        }
+        assert!(matches!(ui.click(Act::Restart), After::Restart));
     }
 
     /// The page once said "installed" while Windows did not run the plug-in.

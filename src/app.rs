@@ -4,7 +4,8 @@ use crate::plugin::Plugin;
 use crate::route::{self, Device, Watch};
 use crate::setup::{self, Installed};
 use crate::spectrum::Spectrum;
-use crate::{hid, route::Session};
+use crate::{hid, route::Session, update};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_SUCCESS};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eCapture, eRender};
@@ -61,6 +62,9 @@ pub struct App {
     /// The installer is at work.
     pub installing: bool,
     pub install_failed: bool,
+    pub update: update::State,
+    /// When to look for a new version; none while that is under way.
+    update_at: Option<Instant>,
     /// Window and message for device notifications.
     notify: (usize, u32),
     ticks: u32,
@@ -107,6 +111,8 @@ impl App {
             plugin: Installed::No,
             installing: false,
             install_failed: false,
+            update: update::State::Current,
+            update_at: Some(Instant::now()),
             notify: (0, 0),
             ticks: 0,
         }
@@ -119,6 +125,23 @@ impl App {
         app.outputs = vec![Device { id: "h".into(), name: "Headphones".into(), headset: true }];
         (app.headset_id, app.autostart, app.plugin) = (Some("h".into()), true, Installed::Yes);
         app
+    }
+
+    /// Whether to look for a new version now. The caller does, and reports to `updated`.
+    pub fn update_due(&mut self) -> bool {
+        // a version that waits for the next start is new enough
+        let waiting = matches!(self.update, update::State::Ready(_));
+        self.cfg.auto_update && !waiting && self.update_at.take_if(|t| *t <= Instant::now()).is_some()
+    }
+    pub fn updated(&mut self, s: update::State) {
+        // right after signing in, the network may not be there yet
+        let hours = if s == update::State::Failed { 1 } else { 24 };
+        (self.update, self.update_at) = (s, Some(Instant::now() + Duration::from_secs(hours * 3600)));
+    }
+    pub fn toggle_updates(&mut self) {
+        self.cfg.auto_update ^= true;
+        // none means a look is under way
+        self.update_at = self.update_at.map(|_| Instant::now());
     }
 
     /// Whether the plug-in is doing the EQ and mixing.
@@ -508,6 +531,27 @@ fn autostart(change: Option<bool>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_version_is_looked_for_once_a_day_and_only_when_wanted() {
+        use update::State::*;
+        let mut app = App::demo();
+        assert!(app.update_due());
+        assert!(!app.update_due(), "one at a time");
+        app.toggle_updates();
+        app.toggle_updates();
+        assert!(!app.update_due(), "still under way");
+        app.updated(Failed);
+        assert!(!app.update_due());
+        app.toggle_updates();
+        assert!(!app.update_due(), "switched off");
+        app.toggle_updates();
+        assert!(app.update_due(), "switching it on looks at once");
+        app.updated(Ready("9.0.0".into()));
+        app.toggle_updates();
+        app.toggle_updates();
+        assert!(!app.update_due(), "it is in place already");
+    }
 
     #[test]
     fn volume_keys_move_the_master() {
