@@ -1,10 +1,10 @@
 [package]
 name = "arctmix"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/nchaudhury/arctisProDriver"
-description = "Small mixer, EQ and headset control for a wireless headset"
+repository = "https://github.com/nchaudhury/arctmix"
+description = "Open-source SteelSeries Sonar and GG alternative for the Arctis Nova Pro Wireless on Windows"
 
 [dependencies]
 windows = { version = "0.101.0", features = [

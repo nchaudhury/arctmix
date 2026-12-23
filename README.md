@@ -1,11 +1,13 @@
-# Arct\*Mix
+# ArctMix: a SteelSeries Sonar and GG alternative for the Arctis Nova Pro Wireless
 
-A small, fast replacement for SteelSeries Sonar and Engine, for one headset: the **Arctis Nova Pro Wireless**.
-One portable exe under 1 MB, written in Rust. No installer, no kernel driver, no account, and **nothing from SteelSeries needed**.
+**Arct\*Mix** is a free, open-source Windows app that replaces SteelSeries GG (Sonar and Engine) for one headset, the **Arctis Nova Pro Wireless**: per-program mixer, ChatMix, parametric EQ, noise cancelling, sidetone and battery level.
+One portable exe of about 1 MB, written in Rust. No kernel driver, no account, **no measurable added audio delay**, and nothing from SteelSeries needed.
 
-![Mixer](docs/mixer.png)
-![Equalizer](docs/equalizer.png)
-![Headset](docs/headset.png)
+**[Download](https://github.com/nchaudhury/arctmix/releases/latest)** · **[Wiki](https://github.com/nchaudhury/arctmix/wiki)** · **[Report a problem](https://github.com/nchaudhury/arctmix/issues)**
+
+![ArctMix mixer with Game, Chat, Media, Aux and Mic channels and ChatMix for the Arctis Nova Pro Wireless](docs/mixer.png)
+![10-band parametric equalizer with live spectrum](docs/equalizer.png)
+![Headset settings: noise cancelling, transparency, sidetone, gain and base station options](docs/headset.png)
 
 ## What it does
 
@@ -30,12 +32,12 @@ SteelSeries GG is not needed and can be uninstalled. If it is installed, it must
 
 ## Use it
 
-1. Download `arctmix.exe` from [Releases](https://github.com/nchaudhury/arctisProDriver/releases) and run it
+1. Download `arctmix.exe` from [Releases](https://github.com/nchaudhury/arctmix/releases/latest) and run it
 2. In Settings, press **Install plug-in**. Without it, sound plays as usual but the mixer and EQ do nothing
 3. In programs that have their own output setting, such as Discord, choose **Default**
 4. In Settings, turn on **Start with Windows**
 
-The exe is not code-signed, so Windows SmartScreen may warn you the first time. Each release lists a SHA-256 checksum. Releases built while this repository is public also have a build attestation, which you can check with `gh attestation verify arctmix.exe --repo nchaudhury/arctisProDriver`.
+The exe is not code-signed, so Windows SmartScreen may warn you the first time. Each release lists a SHA-256 checksum. Releases after v0.3.0 also have a build attestation, which you can check with `gh attestation verify arctmix.exe --repo nchaudhury/arctmix`.
 
 Settings live in `%APPDATA%\arctmix\config.txt`. To remove the app, first press **Remove plug-in** in Settings, because deleting the exe leaves it in Windows. Then turn off **Start with Windows**, quit from the tray, and delete the exe and that folder.
 
@@ -52,9 +54,23 @@ When the app closes, or crashes, your sound plays on without the EQ. No other ou
 
 ## How it works
 
-The app installs an audio plug-in (`apo/`) on the headset's own output. Windows' audio engine runs one copy of it for every program that plays to the headset, and it applies that program's EQ and volume in place, before Windows mixes the programs. This adds no measurable delay. The app makes the headset the Windows default, tells the plug-in which program belongs to which channel, and sends it the settings.
+The app installs an audio plug-in (`apo/`) on the headset's own output. Windows' audio engine runs one copy of it for every program that plays to the headset, and it applies that program's EQ and volume in place, before Windows mixes the programs. The app makes the headset the Windows default, tells the plug-in which program belongs to which channel, and sends it the settings.
 
-Installing needs admin rights once and restarts Windows' sound services. It turns on *Audio enhancements* for the headset, because Windows runs no plug-in without it, and changes no Windows protection setting. *Remove plug-in* puts everything back.
+### Why it asks for admin rights
+
+Only installing, updating and removing the plug-in need them; the app itself runs without. Windows' audio engine loads the plug-in, so it has to be in `Program Files`, where ordinary programs cannot swap it, and be registered for the whole PC. The installer then restarts Windows' sound services. It also turns on *Audio enhancements* for the headset, because Windows runs no plug-in without it. It changes no Windows protection setting, and *Remove plug-in* puts everything back. [The full list of changes](https://github.com/nchaudhury/arctmix/wiki/Audio-plug-in-and-latency) is in the wiki.
+
+### What it costs in latency
+
+Nothing that could be measured. Median time from a program handing over sound until it is in Windows' mix, 20 streams per row, on one PC:
+
+| | Delay |
+|---|---|
+| Without the plug-in | 31.33 ms |
+| Plug-in installed, app closed | 31.33 ms |
+| Plug-in with the EQ running | 31.31 ms |
+
+About 20 ms of each figure is the test's own buffer. USB, the wireless link and the headset come on top, and are the same with and without the plug-in.
 
 If the headset is off, the base station keeps playing to its line out.
 
