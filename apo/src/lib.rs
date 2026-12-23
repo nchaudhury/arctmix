@@ -1,5 +1,6 @@
 //! The audio plug-in: Windows' audio engine runs one of these for every program that plays to the headset, and it
-//! applies that program's EQ and volume in place, without added delay. Settings come from the app (link.rs).
+//! applies that program's EQ and volume in place, without added delay. Under a second id it does the same to the
+//! headset's microphone. Settings come from the app (link.rs).
 //! The engine creates effects as part of a bigger COM object (aggregation), which the `windows` crate cannot
 //! generate, so the COM layer is written out by hand. A panic or a fault here would stop all sound on the PC.
 #[path = "../../src/dsp.rs"]
@@ -22,6 +23,7 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::core::*;
 
 const CLSID: GUID = GUID::from_u128(0x6f1d2c0a_5b1e_4a7e_9c55_2f1f8a7d3e01);
+const CLSID_MIC: GUID = GUID::from_u128(0x6f1d2c0a_5b1e_4a7e_9c55_2f1f8a7d3e02);
 
 /// The shared memory stays mapped for as long as the audio engine runs.
 fn link() -> Option<&'static Link> {
@@ -81,6 +83,7 @@ struct Obj {
     fx: &'static FxVt,
     outer: *mut c_void,
     refs: AtomicU32,
+    mic: bool,
     channels: u32,
     frame_bytes: usize,
     /// None while unlocked, and for formats this plug-in leaves alone.
@@ -158,14 +161,14 @@ unsafe extern "system" fn latency(_: *mut c_void, t: *mut i64) -> HRESULT {
     unsafe { *t = 0 };
     S_OK
 }
-unsafe extern "system" fn props(_: *mut c_void, out: *mut *mut APO_REG_PROPERTIES) -> HRESULT {
+unsafe extern "system" fn props(this: *mut c_void, out: *mut *mut APO_REG_PROPERTIES) -> HRESULT {
     unsafe {
         let p = CoTaskMemAlloc(size_of::<APO_REG_PROPERTIES>()) as *mut APO_REG_PROPERTIES;
         if p.is_null() {
             return E_OUTOFMEMORY;
         }
         p.write(APO_REG_PROPERTIES {
-            clsid: CLSID,
+            clsid: if (*obj::<1>(this)).mic { CLSID_MIC } else { CLSID },
             Flags: APO_FLAG(APO_FLAG_DEFAULT.0 | APO_FLAG_INPLACE.0),
             szFriendlyName: [0; 256],
             szCopyrightInfo: [0; 256],
@@ -234,9 +237,12 @@ unsafe extern "system" fn lock(
         }
         (o.channels, o.frame_bytes) = (f.dwSamplesPerFrame, (f.dwSamplesPerFrame * f.dwBytesPerSampleContainer) as usize);
         const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-        let ours = f.guidFormatType == FLOAT && f.dwBytesPerSampleContainer == 4 && f.dwSamplesPerFrame == 2;
+        let ours = f.guidFormatType == FLOAT && f.dwBytesPerSampleContainer == 4 && (f.dwSamplesPerFrame == 2 || o.mic && f.dwSamplesPerFrame == 1);
         o.sound = None; // gives its slot back first
-        o.sound = link().filter(|_| ours).map(|l| Sound::new(l, std::process::id(), f.fFramesPerSecond as u32));
+        o.sound = link().filter(|_| ours).map(|l| {
+            let rate = f.fFramesPerSecond as u32;
+            if o.mic { Sound::mic(l, rate) } else { Sound::new(l, std::process::id(), rate) }
+        });
         S_OK
     }
 }
@@ -260,7 +266,12 @@ unsafe extern "system" fn process(p: *mut c_void, _: u32, input: *const *const A
                 std::ptr::copy(i.pBuffer as *const u8, out.pBuffer as *mut u8, n * o.frame_bytes);
             }
             if let Some(s) = &mut o.sound {
-                s.run(std::slice::from_raw_parts_mut(out.pBuffer as *mut [f32; 2], n), GetTickCount64());
+                let now = GetTickCount64();
+                if o.channels == 1 {
+                    s.run_mono(std::slice::from_raw_parts_mut(out.pBuffer as *mut f32, n), now);
+                } else {
+                    s.run(std::slice::from_raw_parts_mut(out.pBuffer as *mut [f32; 2], n), now);
+                }
             }
         }
         out.u32ValidFrameCount = i.u32ValidFrameCount;
@@ -269,7 +280,9 @@ unsafe extern "system" fn process(p: *mut c_void, _: u32, input: *const *const A
 }
 
 #[implement(IClassFactory)]
-struct Factory;
+struct Factory {
+    mic: bool,
+}
 impl IClassFactory_Impl for Factory_Impl {
     fn CreateInstance(&self, outer: Ref<IUnknown>, iid: *const GUID, out: *mut *mut c_void) -> Result<()> {
         unsafe {
@@ -287,6 +300,7 @@ impl IClassFactory_Impl for Factory_Impl {
                 fx: &FX,
                 outer: host,
                 refs: AtomicU32::new(1),
+                mic: self.mic,
                 channels: 2,
                 frame_bytes: 8,
                 sound: None,
@@ -310,10 +324,10 @@ impl IClassFactory_Impl for Factory_Impl {
 unsafe extern "system" fn DllGetClassObject(clsid: *const GUID, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     unsafe {
         *out = std::ptr::null_mut();
-        if *clsid != CLSID {
+        if *clsid != CLSID && *clsid != CLSID_MIC {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
-        let f: IClassFactory = Factory.into();
+        let f: IClassFactory = Factory { mic: *clsid == CLSID_MIC }.into();
         f.query(iid, out)
     }
 }

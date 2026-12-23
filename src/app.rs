@@ -1,6 +1,6 @@
 //! Ties the parts together: owns the settings, the plug-in and the headset, and keeps them in step.
-use crate::config::{CHANNELS, Config, Params, chatmix_to_dial, dial_to_chatmix};
-use crate::plugin::Plugin;
+use crate::config::{CHANNELS, Config, MIC, Params, chatmix_to_dial, dial_to_chatmix};
+use crate::plugin::{Plugin, mix_rate};
 use crate::route::{self, Device, Watch};
 use crate::setup::{self, Installed};
 use crate::spectrum::Spectrum;
@@ -39,9 +39,10 @@ pub struct App {
     /// The tick of the last try to listen.
     listen_try: u32,
     pub mic_peak: f32,
-    /// Hears what the headset plays, for the equalizer's graph.
+    /// Hears what the headset plays, or the microphone, for the equalizer's graph.
     output: Option<route::Listen>,
     output_try: u32,
+    output_is_mic: bool,
     pub spectrum: Spectrum,
     /// Windows' privacy settings keep programs away from microphones.
     pub mic_blocked: bool,
@@ -62,6 +63,9 @@ pub struct App {
     /// The installer is at work.
     pub installing: bool,
     pub install_failed: bool,
+    /// The equalizer is in the microphone.
+    pub mic_eq: bool,
+    pub mic_failed: bool,
     pub update: update::State,
     /// When to look for a new version; none while that is under way.
     update_at: Option<Instant>,
@@ -94,6 +98,7 @@ impl App {
             mic_peak: 0.0,
             output: None,
             output_try: u32::MAX,
+            output_is_mic: false,
             spectrum: Spectrum::default(),
             mic_blocked: false,
             mic_volume: 1.0,
@@ -111,6 +116,8 @@ impl App {
             plugin: Installed::No,
             installing: false,
             install_failed: false,
+            mic_eq: false,
+            mic_failed: false,
             update: update::State::Current,
             update_at: Some(Instant::now()),
             notify: (0, 0),
@@ -123,7 +130,7 @@ impl App {
     pub fn demo() -> Self {
         let mut app = Self::blank(Config::default());
         app.outputs = vec![Device { id: "h".into(), name: "Headphones".into(), headset: true }];
-        (app.headset_id, app.autostart, app.plugin) = (Some("h".into()), true, Installed::Yes);
+        (app.headset_id, app.mic_id, app.autostart, app.plugin) = (Some("h".into()), Some("m".into()), true, Installed::Yes);
         app
     }
 
@@ -152,6 +159,9 @@ impl App {
     pub fn headset_id(&self) -> Option<&str> {
         self.headset_id.as_deref()
     }
+    pub fn mic_id(&self) -> Option<&str> {
+        self.mic_id.as_deref()
+    }
     pub fn headset_found(&self) -> bool {
         self.headset_id.is_some()
     }
@@ -161,12 +171,24 @@ impl App {
         let before = self.shown();
         if self.ticks % 4 == 1 {
             self.rival = !route::rival_processes(&route::processes()).is_empty();
-            if self.headset_id.is_none() {
+            // right after the sound services start, the microphone can turn up later than the output
+            if self.headset_id.is_none() || self.mic_id.is_none() {
                 self.attach();
+                if self.mic_id.is_some() {
+                    self.running = None; // starts again below, now with the microphone
+                }
             }
             let was = std::mem::replace(&mut self.plugin, self.headset_id.as_ref().map_or(Installed::No, |h| setup::installed(h)));
             if self.plugin != was {
                 self.failed = None;
+            }
+            self.mic_eq = self.mic_id.as_ref().is_some_and(|m| setup::mic_on(m));
+            // its format can be changed in Windows at any time, and could not be read if it was not ready at the start
+            if self.mic_eq
+                && let (Some(r), Some(Ok(rate))) = (&self.running, self.mic_id.as_ref().map(|m| mix_rate(m)))
+                && !r.plugin.mic_fits(rate)
+            {
+                self.running = None;
             }
         }
         // removed, switched off, or a Windows update put its own effect back; and never play alongside the other software
@@ -190,7 +212,14 @@ impl App {
 
     /// What the pages show that only a tick can notice changing.
     fn shown(&self) -> impl PartialEq + use<> {
-        ((self.rival, self.running(), self.plugin, self.installing), self.cfg.master, self.master_muted, self.mic_volume, self.mic_muted, self.headset_found())
+        (
+            (self.rival, self.running(), self.plugin, self.installing, self.mic_eq),
+            self.cfg.master,
+            self.master_muted,
+            self.mic_volume,
+            self.mic_muted,
+            self.headset_found(),
+        )
     }
 
     /// Starts the plug-in's work if it is off and everything it needs is there.
@@ -209,7 +238,7 @@ impl App {
     }
 
     fn start(&self, headset: &str) -> Result<Running> {
-        let plugin = Plugin::open(headset, &self.params())?;
+        let plugin = Plugin::open(headset, self.mic_id.as_deref(), &self.params())?;
         if route::default_device(eRender).ok().as_deref() != Some(headset) {
             route::set_default(headset)?;
         }
@@ -306,8 +335,9 @@ impl App {
     }
 
     /// After the installer ran. Windows' sound services were restarted, so everything is opened again.
-    pub fn plugin_changed(&mut self, failed: bool) {
-        (self.installing, self.install_failed) = (false, failed);
+    pub fn plugin_changed(&mut self, failed: bool, mic: bool) {
+        self.installing = false;
+        *(if mic { &mut self.mic_failed } else { &mut self.install_failed }) = failed;
         self.reset();
         self.tick();
     }
@@ -345,7 +375,7 @@ impl App {
     fn params(&self) -> Vec<Params> {
         // with the headset off the base station plays to its line out, where headphone EQ may not fit
         let flat = self.cfg.flat_when_off && self.head.present && self.head.power == hid::Power::Off;
-        (0..CHANNELS).map(|c| self.cfg.params(c, flat, self.master_muted)).collect()
+        (0..CHANNELS).map(|c| self.cfg.params(c, flat, self.master_muted)).chain([self.cfg.mic_params()]).collect()
     }
 
     /// Pushes changed settings to the plug-in.
@@ -379,16 +409,21 @@ impl App {
     }
 
     /// Follows the sound while the equalizer is on screen. Returns whether the picture moved.
-    pub fn read_spectrum(&mut self, shown: bool) -> bool {
+    pub fn read_spectrum(&mut self, shown: bool, channel: usize) -> bool {
+        let mic = channel == MIC;
+        if self.output_is_mic != mic {
+            (self.output, self.output_try, self.output_is_mic) = (None, u32::MAX, mic);
+            self.spectrum = Spectrum::default();
+        }
         // listening keeps the output awake, and then neither the headset nor the PC would go to sleep: only while sound plays
-        if !shown || self.peaks == [0.0; CHANNELS] {
+        if !shown || if mic { !self.mic_eq } else { self.peaks == [0.0; CHANNELS] } {
             (self.output, self.output_try) = (None, u32::MAX);
         } else if self.output.is_none()
             && self.output_try != self.ticks
-            && let Some(id) = &self.headset_id
+            && let Some(id) = if mic { &self.mic_id } else { &self.headset_id }
         {
             self.output_try = self.ticks;
-            self.output = route::Listen::new(id, true).ok();
+            self.output = route::Listen::new(id, !mic).ok();
         }
         if !shown {
             self.spectrum = Spectrum::default(); // or the old picture would flash up when the page opens again

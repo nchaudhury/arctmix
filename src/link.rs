@@ -14,7 +14,7 @@ use windows::core::Result;
 pub fn folder() -> PathBuf {
     PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or(r"C:\Program Files".into())).join("ArctMix")
 }
-/// Ends in a version: a changed layout needs a new name.
+/// Ends in a version: a changed layout needs a new name. Additions at the end do not: older plug-ins never look there.
 pub fn path() -> PathBuf {
     folder().join("link1.bin")
 }
@@ -22,6 +22,8 @@ pub const FILTERS: usize = 13;
 pub const STREAMS: usize = 64;
 /// Blocks of history per stream.
 pub const PEAKS: usize = 32;
+/// The microphone's number among the settings, after the four channels.
+pub const MIC: usize = 4;
 /// A stream whose program is not known yet.
 pub const NONE: u32 = u32::MAX;
 /// Without a sign of life from the app for this long, sound passes through untouched.
@@ -58,9 +60,14 @@ pub struct Link {
     pub rate: AtomicU32,
     /// Channel for streams whose program is not known yet.
     pub fallback: AtomicU32,
-    pub channels: [Channel; 4],
+    pub channels: [Channel; MIC],
     pub streams: [Stream; STREAMS],
+    // plug-ins up to version 0 end here
+    pub mic: Channel,
+    /// Sample rate the microphone's filters are made for, 0 while there is no microphone.
+    pub mic_rate: AtomicU32,
 }
+const _: () = assert!(std::mem::offset_of!(Link, mic) == 11_376, "older plug-ins would read the wrong place");
 
 /// What a stream does to its sound.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -113,6 +120,10 @@ impl Channel {
 }
 
 impl Link {
+    /// The settings of a channel, or of the microphone.
+    pub fn channel(&self, n: usize) -> Option<&Channel> {
+        if n == MIC { Some(&self.mic) } else { self.channels.get(n) }
+    }
     pub fn app_lives(&self, now: u64) -> bool {
         // the file outlives a restart of the PC, when the clock starts again at 0
         now.abs_diff(self.alive.load(Relaxed)) < DEAD_MS

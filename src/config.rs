@@ -6,6 +6,9 @@ pub const CHANNELS: usize = 4;
 /// Wide enough for the curves AutoEq makes.
 pub const Q_MIN: f32 = 0.1;
 pub const NAMES: [&str; CHANNELS] = ["Game", "Chat", "Media", "Aux"];
+/// What has an equalizer: the channels, and after them the microphone.
+pub const EQS: [&str; CHANNELS + 1] = ["Game", "Chat", "Media", "Aux", "Mic"];
+pub const MIC: usize = crate::link::MIC;
 const KINDS: [(Kind, &str); 6] = [
     (Kind::Peak, "peak"),
     (Kind::LowShelf, "lowshelf"),
@@ -70,7 +73,7 @@ pub struct Params {
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Config {
-    pub eq: [Eq; CHANNELS],
+    pub eq: [Eq; EQS.len()],
     pub volume: [f32; CHANNELS],
     pub mute: [bool; CHANNELS],
     pub master: f32,
@@ -90,7 +93,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            eq: [Eq::tuned(2.0), Eq::flat(), Eq::tuned(3.0), Eq::flat()],
+            eq: [Eq::tuned(2.0), Eq::flat(), Eq::tuned(3.0), Eq::flat(), Eq::flat()],
             volume: [1.0; CHANNELS],
             mute: [false; CHANNELS],
             master: 1.0,
@@ -131,7 +134,7 @@ impl Config {
         for i in 0..CHANNELS {
             o += &format!("{0}.volume = {1}\n{0}.mute = {2}\n", NAMES[i].to_lowercase(), self.volume[i], self.mute[i]);
         }
-        for (name, e) in NAMES.iter().zip(&self.eq) {
+        for (name, e) in EQS.iter().zip(&self.eq) {
             let n = name.to_lowercase();
             o += &format!("{n}.on = {}\n{n}.tone = {} {} {}\n{n}.boost = {}\n{n}.level = {}\n", e.on, e.tone[0], e.tone[1], e.tone[2], e.boost, e.level);
             for (i, b) in e.bands.iter().enumerate() {
@@ -170,16 +173,16 @@ impl Config {
                 }
                 _ => {
                     let Some((name, field)) = key.split_once('.') else { continue };
-                    let Some(ch) = NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)) else { continue };
+                    let Some(ch) = EQS.iter().position(|n| n.eq_ignore_ascii_case(name)) else { continue };
                     let e = &mut c.eq[ch];
                     let parts: Vec<&str> = v.split_whitespace().collect();
                     match (field, parts.as_slice()) {
-                        ("volume", [x]) => {
+                        ("volume", [x]) if ch < CHANNELS => {
                             if let Some(x) = num(x, 0.0, 1.0) {
                                 c.volume[ch] = x
                             }
                         }
-                        ("mute", _) => c.mute[ch] = v == "true",
+                        ("mute", _) if ch < CHANNELS => c.mute[ch] = v == "true",
                         ("on", _) => e.on = v == "true",
                         ("boost", [b]) => {
                             if let Some(x) = num(b, -12.0, 12.0) {
@@ -230,8 +233,10 @@ impl Config {
         }
         // locking again would pull a master that was moved since up to 100%
         let moved = to.lock_volume && self.master != from.master;
-        for c in 0..CHANNELS {
+        for c in 0..EQS.len() {
             one(&mut self.eq[c], &from.eq[c], &to.eq[c]);
+        }
+        for c in 0..CHANNELS {
             one(&mut self.volume[c], &from.volume[c], &to.volume[c]);
             one(&mut self.mute[c], &from.mute[c], &to.mute[c]);
         }
@@ -258,6 +263,12 @@ impl Config {
         };
         let gain = if muted || self.mute[ch] { 0.0 } else { mix * fader_gain(self.volume[ch]) * 10f32.powf(e.boost / 20.0) };
         Params { bands: if flat { vec![] } else { e.active() }, gain, level: e.level }
+    }
+
+    /// The same for the microphone, whose volume and mute are Windows' own.
+    pub fn mic_params(&self) -> Params {
+        let e = &self.eq[MIC];
+        Params { bands: e.active(), gain: 10f32.powf(e.boost / 20.0), level: e.level }
     }
 
     /// The channel a program plays on: the user's choice, else a guess from its name.
@@ -318,11 +329,13 @@ mod tests {
     fn settings_survive_a_round_trip() {
         let mut c = Config { chatmix: -0.25, lock_volume: true, close_rival: true, auto_update: false, ..Default::default() };
         c.eq[3].bands[4] = Band { on: false, kind: Kind::Notch, freq: 1234.5, gain: 0.0, q: 7.0 };
-        (c.eq[1].boost, c.eq[2].boost) = (3.5, -5.8);
+        (c.eq[1].boost, c.eq[2].boost, c.eq[MIC].boost) = (3.5, -5.8, 2.0);
         (c.volume[2], c.mute[3], c.flat_when_off) = (0.4, true, true);
         c.set_master(0.9);
         c.set_route("My Game = 2.exe", 3);
         assert_eq!(Config::parse(&c.text()), c);
+        let odd = Config::parse("mic.volume = 0.2\nmic.mute = true\nroute.game = mic");
+        assert_eq!(odd, Config::default(), "the microphone is no channel for programs");
     }
 
     #[test]
