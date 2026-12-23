@@ -255,45 +255,6 @@ impl Leveler {
     }
 }
 
-/// Look-ahead peak limiter: the user's EQ boosts by 5 dB, so full-scale audio would clip without it.
-pub struct Limiter {
-    delay: Vec<[f32; 2]>,
-    pos: usize,
-    gain: f32,
-    hold: usize,
-    target: f32,
-}
-
-pub const LOOK: usize = 48; // 0.5 ms at 96 kHz
-const CEILING: f32 = 0.985;
-
-impl Default for Limiter {
-    fn default() -> Self {
-        Self { delay: vec![[0.0; 2]; LOOK], pos: 0, gain: 1.0, hold: 0, target: 1.0 }
-    }
-}
-
-impl Limiter {
-    pub fn run(&mut self, frames: &mut [[f32; 2]]) {
-        for f in frames {
-            let need = CEILING / f[0].abs().max(f[1].abs()).max(CEILING);
-            if need <= self.target {
-                self.target = need;
-                self.hold = LOOK;
-            } else if self.hold > 0 {
-                self.hold -= 1;
-            } else {
-                self.target += (1.0 - self.target) * 0.0002;
-            }
-            // reaches the target to within 0.1 % inside the look-ahead window
-            self.gain += (self.target - self.gain) * if self.target < self.gain { 0.14 } else { 0.001 };
-            let out = std::mem::replace(&mut self.delay[self.pos], *f);
-            self.pos = (self.pos + 1) % LOOK;
-            *f = out.map(|x| (x * self.gain).clamp(-1.0, 1.0));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,19 +356,5 @@ mod tests {
         };
         let gap = |amount| settled(0.5, amount) - settled(0.05, amount);
         assert!((gap(0.0) - 20.0).abs() < 0.01 && gap(1.0) < 8.0, "{}", gap(1.0));
-    }
-
-    #[test]
-    fn limiter_caps_loud_audio_and_leaves_quiet_audio_alone() {
-        let tone = |amp: f64| -> Vec<[f32; 2]> { (0..48_000).map(|i| [((2.0 * PI * 997.0 * i as f64 / RATE).sin() * amp) as f32; 2]).collect() };
-        let mut loud = tone(1.8);
-        Limiter::default().run(&mut loud);
-        assert!(loud.iter().all(|f| f[0].abs() <= 1.0));
-        // no flat-topping once settled: few samples sit on the ceiling
-        assert!(loud[9600..].iter().filter(|f| f[0].abs() > 0.9999).count() == 0);
-        let quiet = tone(0.5);
-        let mut out = quiet.clone();
-        Limiter::default().run(&mut out);
-        assert!(out[LOOK..].iter().zip(&quiet).all(|(a, b)| (a[0] - b[0]).abs() < 1e-6));
     }
 }

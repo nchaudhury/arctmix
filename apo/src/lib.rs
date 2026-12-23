@@ -186,15 +186,29 @@ unsafe extern "system" fn props(_: *mut c_void, out: *mut *mut APO_REG_PROPERTIE
 unsafe extern "system" fn init(_: *mut c_void, _: u32, _: *const u8) -> HRESULT {
     S_OK
 }
-/// Any format is fine as long as both sides agree.
-unsafe extern "system" fn same(_: *mut c_void, _: *mut c_void, want: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+/// Any format is fine as long as both sides agree. If they do not, the plug-in must say so and name the other
+/// side's format: only then does Windows convert the sound itself. A plain yes makes Windows promise programs formats
+/// that it then cannot open, such as 44.1 kHz or 7.1 on a 48 kHz stereo headset.
+unsafe extern "system" fn same(_: *mut c_void, other: *mut c_void, want: *mut c_void, out: *mut *mut c_void) -> HRESULT {
     unsafe {
-        if want.is_null() || out.is_null() {
+        let Some(wanted) = IAudioMediaType::from_raw_borrowed(&want) else { return E_POINTER };
+        if out.is_null() {
             return E_POINTER;
         }
-        *out = want;
-        ((**(want as *const *const Unk)).add)(want);
-        S_OK
+        let key = |t: &IAudioMediaType| {
+            let mut f = UNCOMPRESSEDAUDIOFORMAT::default();
+            t.GetUncompressedAudioFormat(&mut f).map(|_| (f.guidFormatType, f.dwSamplesPerFrame, f.dwBytesPerSampleContainer, f.fFramesPerSecond as u32))
+        };
+        let (given, answer) = match IAudioMediaType::from_raw_borrowed(&other) {
+            Some(o) => match (key(o), key(wanted)) {
+                (Ok(a), Ok(b)) if a == b => (wanted, S_OK),
+                (Err(e), _) | (_, Err(e)) => return e.code(),
+                _ => (o, S_FALSE),
+            },
+            None => (wanted, S_OK),
+        };
+        *out = given.clone().into_raw();
+        answer
     }
 }
 unsafe extern "system" fn channels(p: *mut c_void, n: *mut u32) -> HRESULT {
@@ -307,4 +321,45 @@ unsafe extern "system" fn DllGetClassObject(clsid: *const GUID, iid: *const GUID
 #[unsafe(no_mangle)]
 extern "system" fn DllCanUnloadNow() -> HRESULT {
     S_FALSE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Media::Audio::WAVEFORMATEX;
+
+    #[implement(IAudioMediaType)]
+    struct Format(u32, f32);
+    impl IAudioMediaType_Impl for Format_Impl {
+        fn IsCompressedFormat(&self) -> Result<BOOL> {
+            Ok(false.into())
+        }
+        fn IsEqual(&self, _: Ref<IAudioMediaType>) -> Result<u32> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetUncompressedAudioFormat(&self, f: *mut UNCOMPRESSEDAUDIOFORMAT) -> Result<()> {
+            unsafe { *f = UNCOMPRESSEDAUDIOFORMAT { dwSamplesPerFrame: self.0, dwBytesPerSampleContainer: 4, fFramesPerSecond: self.1, ..Default::default() } };
+            Ok(())
+        }
+        fn GetAudioFormat(&self) -> *mut WAVEFORMATEX {
+            std::ptr::null_mut()
+        }
+    }
+
+    #[test]
+    fn a_format_the_headset_does_not_have_is_left_to_windows() {
+        let headset: IAudioMediaType = Format(2, 48_000.0).into();
+        let ask = |channels, rate, other: *mut c_void| unsafe {
+            let want: IAudioMediaType = Format(channels, rate).into();
+            let mut out = std::ptr::null_mut();
+            let r = same(std::ptr::null_mut(), other, want.as_raw(), &mut out);
+            let got = IAudioMediaType::from_raw(out);
+            (r, got == want, got == headset)
+        };
+        assert_eq!(ask(2, 48_000.0, headset.as_raw()), (S_OK, true, false));
+        for (channels, rate) in [(2, 44_100.0), (2, 96_000.0), (1, 48_000.0), (6, 48_000.0), (8, 48_000.0)] {
+            assert_eq!(ask(channels, rate, headset.as_raw()), (S_FALSE, false, true), "{channels} at {rate}");
+        }
+        assert_eq!(ask(8, 48_000.0, std::ptr::null_mut()), (S_OK, true, false), "nothing to compare with");
+    }
 }

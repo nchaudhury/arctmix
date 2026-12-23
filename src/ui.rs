@@ -51,9 +51,7 @@ pub enum Act {
     Mic,
     MicMute,
     More(usize),
-    Spare,
     FlatWhenOff,
-    Exclusive,
     Plugin,
     Mute(usize),
     ChatMix,
@@ -179,19 +177,6 @@ fn rgb(c: u32) -> D2D1_COLOR_F {
 }
 fn at(x: f32, y: f32) -> Vector2 {
     Vector2 { x, y }
-}
-
-/// What Settings says about the measured delay (ms, and whether the app has the headset to itself).
-fn delay_text(measured: Option<(f32, bool)>, plugin_offered: bool) -> String {
-    match measured {
-        _ if plugin_offered => {
-            let now = measured.map_or(String::new(), |(ms, alone)| format!("{} {ms:.0} ms. ", if alone { "Measured delay" } else { "Headset shared, delay" }));
-            now + "The audio plug-in adds none. Windows asks for admin rights, and sound stops briefly"
-        }
-        Some((ms, true)) => format!("Uses the headset for this app alone. Measured delay {ms:.0} ms"),
-        Some((ms, false)) => format!("The headset is shared right now. Measured delay {ms:.0} ms"),
-        None => "Uses the headset for this app alone. The delay is measured while sound plays".into(),
-    }
 }
 
 const GRAPH: D2D_RECT_F = D2D_RECT_F { left: 64.0, top: 132.0, right: 976.0, bottom: 440.0 };
@@ -367,7 +352,6 @@ pub enum After {
     AppMenu(usize),
     /// The programs of a channel that do not fit in its strip.
     MoreMenu(usize),
-    SpareMenu,
     /// Install or remove the plug-in, with admin rights.
     Plugin,
 }
@@ -548,21 +532,46 @@ impl Ui {
         g.mid(if h.mic_muted { "\u{F781}" } else { "\u{E720}" }, &g.icon, rect(940.0, 16.0, 28.0, 44.0), if h.mic_muted { WARN } else { TEXT });
     }
 
+    /// What the plug-in is doing, and what its button offers.
+    fn plugin(&self) -> (&'static str, Option<&'static str>) {
+        let a = &self.app;
+        match a.plugin {
+            _ if a.installing => ("Windows asks for admin rights, and sound stops briefly", Some("Working\u{2026}")),
+            _ if !a.headset_found() => ("Waiting for the headset's base station", None),
+            Installed::No if !crate::setup::available() => ("This build comes without the plug-in, so the mixer and EQ do nothing", None),
+            Installed::No if a.install_failed => ("It could not be installed, so the mixer and EQ do nothing", Some("Install plug-in")),
+            Installed::No => ("Not installed, so the mixer and EQ do nothing. Windows asks for admin rights, and sound stops briefly", Some("Install plug-in")),
+            Installed::Old => ("From another version of this app, so the mixer and EQ do nothing until it is updated", Some("Update plug-in")),
+            Installed::Off => ("Audio enhancements are off for the headset in Windows, so the mixer and EQ do nothing", Some("Turn on")),
+            Installed::Yes if a.running() => {
+                ("Does the EQ and mixing inside Windows. Programs play straight to the headset, with no added delay", Some("Remove plug-in"))
+            }
+            Installed::Yes if a.rival => ("Paused while another headset program is running", Some("Remove plug-in")),
+            Installed::Yes => ("Installed, but Windows has not started it, so the mixer and EQ do nothing. Trying again", Some("Remove plug-in")),
+        }
+    }
+
     /// Explains why sound or controls are not ours yet. Returns true if it drew.
     fn notice(&mut self, g: &Gfx, y: f32) -> bool {
-        let (text, rival) = if self.app.rival {
-            ("Another headset program is running and controls the headset. Close it to use this app", true)
+        let (text, button) = if self.app.rival {
+            ("Another headset program is running and controls the headset. Close it to use this app", Some(("Close it", Act::CloseRival)))
         } else if !self.app.headset_found() {
-            ("Waiting for the headset's base station", false)
-        } else if self.app.spares.is_empty() && !self.app.direct_sound() {
-            ("No second output found. Programs need one to play into, for example a monitor or the PC's own speakers", false)
+            ("Waiting for the headset's base station", None)
+        } else if self.page == Page::Mixer && self.app.plugin != Installed::Yes {
+            // Settings has its own row for this, and the headset page works without the plug-in
+            let text = match self.app.plugin {
+                Installed::Off => "Audio enhancements are off for the headset in Windows, so the mixer and EQ do nothing",
+                Installed::Old => "The audio plug-in is from another version, so the mixer and EQ do nothing",
+                _ => "The audio plug-in is not installed, so the mixer and EQ do nothing",
+            };
+            (text, self.plugin().1.map(|label| (label, Act::Plugin)))
         } else {
             return false;
         };
         g.fill(rect(24.0, y, 952.0, 48.0), 14.0, CARD);
-        g.left(text, &g.body, rect(44.0, y, 800.0, 48.0), TEXT);
-        if rival {
-            self.button(g, rect(856.0, y + 8.0, 104.0, 32.0), "Close it", Act::CloseRival, true);
+        g.left(text, &g.body, rect(44.0, y, 760.0, 48.0), TEXT);
+        if let Some((label, act)) = button {
+            self.button(g, rect(820.0, y + 8.0, 140.0, 32.0), label, act, true);
         }
         true
     }
@@ -689,21 +698,14 @@ impl Ui {
         g.right("Game", &g.body, rect(140.0, 560.0, 60.0, 80.0), SECOND);
         self.slider(g, 224.0, 600.0, 400.0, Act::ChatMix, 0.5);
         g.left("Chat", &g.body, rect(648.0, 560.0, 60.0, 80.0), SECOND);
-        let status = |y, h| rect(736.0, y, 220.0, h);
-        // two lines, so that a long name can never push the advice out of sight
-        if let Some(name) = self.app.direct.first() {
-            g.right(&format!("{name} skips the mixer"), &g.small, status(580.0, 20.0), WARN);
-            g.right("Set its output to Default", &g.small, status(600.0, 20.0), WARN);
-            return;
-        }
         let line = if !self.app.running() {
-            "Starting"
+            "Audio plug-in not running yet"
         } else if self.app.head.power == Power::Off {
             "Headset off, playing to line out"
         } else {
             "Playing to the headset"
         };
-        g.right(line, &g.small, status(560.0, 80.0), MUTED);
+        g.right(line, &g.small, rect(736.0, 560.0, 220.0, 80.0), MUTED);
     }
 
     fn equalizer(&mut self, g: &Gfx) {
@@ -824,7 +826,7 @@ impl Ui {
 
     fn headset(&mut self, g: &Gfx) {
         let noticed = self.notice(g, 592.0);
-        // the settings go over USB, so they work without a second output or the headset's sound device
+        // the settings go over USB, so they work without the plug-in or the headset's sound device
         let live = self.app.head.present && !self.app.rival;
         for (i, f) in FIELDS.iter().enumerate() {
             let (x, row) = (24.0 + (i / 7) as f32 * 484.0, (i % 7) as f32);
@@ -852,21 +854,9 @@ impl Ui {
     }
 
     fn settings(&mut self, g: &Gfx) {
-        let direct = self.app.direct_sound();
-        let plugin = match self.app.plugin {
-            _ if self.app.installing => Some("Working\u{2026}"),
-            Installed::Yes => Some("Remove plug-in"),
-            Installed::Old => Some("Update plug-in"),
-            Installed::No => crate::setup::available().then_some("Install plug-in"),
-        };
-        let delay = match self.app.delay() {
-            _ if direct => "The audio plug-in does the EQ inside Windows. Programs play straight to the headset".into(),
-            _ if self.app.install_failed => "The plug-in could not be changed. The sound works as before".into(),
-            _ if self.app.plugin == Installed::Yes => "Windows did not start the audio plug-in, so this app mixes the sound itself".into(),
-            measured => delay_text(measured, plugin.is_some()),
-        };
+        let (state, button) = self.plugin();
         let rows = [
-            (Act::Exclusive, if direct { "No added delay" } else { "Shortest delay" }, delay.as_str(), self.app.cfg.exclusive),
+            (Act::Plugin, "Audio plug-in", state, false),
             (Act::Autostart, "Start with Windows", "Opens in the tray when you sign in", self.app.autostart),
             (
                 Act::Lock,
@@ -882,41 +872,22 @@ impl Ui {
             ),
             (Act::ReplaceRival, "Close other headset software at startup", "Such software would overwrite the headset's settings", self.app.cfg.close_rival),
         ];
-        g.fill(rect(24.0, 80.0, 952.0, 480.0), 14.0, CARD);
+        g.fill(rect(24.0, 80.0, 952.0, 400.0), 14.0, CARD);
         for (i, (act, title, help, on)) in rows.into_iter().enumerate() {
             let y = 80.0 + i as f32 * 80.0;
             g.left(title, &g.title, rect(44.0, y + 16.0, 700.0, 24.0), TEXT);
             g.left(help, &g.small, rect(44.0, y + 42.0, 800.0, 20.0), MUTED);
-            if act == Act::Exclusive
-                && let Some(label) = plugin
-            {
-                self.button(g, rect(if direct { 816.0 } else { 756.0 }, y + 24.0, 140.0, 32.0), label, Act::Plugin, false);
-            }
-            // the switch belongs to the app's own mixing, which the plug-in replaces
-            if act != Act::Exclusive || !direct {
+            if act != Act::Plugin {
                 self.switch(g, 916.0, y + 28.0, act, on);
+            } else if let Some(label) = button {
+                self.button(g, rect(816.0, y + 24.0, 140.0, 32.0), label, act, false);
             }
-            g.line(at(44.0, y + 80.0), at(956.0, y + 80.0), LINE);
+            if i > 0 {
+                g.line(at(44.0, y), at(956.0, y), LINE);
+            }
         }
-        g.left("Programs play into", &g.title, rect(44.0, 496.0, 500.0, 24.0), TEXT);
-        g.left(
-            if direct {
-                "With the plug-in, no second output is needed"
-            } else {
-                "Pick an output you do not use. It is muted while this app runs, and the mix goes to the headset"
-            },
-            &g.small,
-            rect(44.0, 522.0, 620.0, 20.0),
-            MUTED,
-        );
-        let name = self.app.spare().map_or("None found".to_string(), |d| d.name.clone());
-        if direct {
-            g.right("The headset", &g.body, rect(676.0, 504.0, 280.0, 32.0), SECOND);
-        } else {
-            self.button(g, rect(676.0, 504.0, 280.0, 32.0), &name, Act::Spare, false);
-        }
-        g.left(&format!("Arct*Mix {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 568.0, 100.0, 20.0), MUTED);
-        self.notice(g, 600.0);
+        g.left(&format!("Arct*Mix {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 488.0, 100.0, 20.0), MUTED);
+        self.notice(g, 520.0);
     }
 
     // ---- values ----
@@ -1014,13 +985,12 @@ impl Ui {
                 self.app.apply();
                 return After::Nothing;
             }
-            Act::Exclusive => {
-                self.app.toggle_exclusive();
-                return After::Nothing;
-            }
             Act::App(i) => return After::AppMenu(i),
             Act::More(c) => return After::MoreMenu(c),
-            Act::Spare => return After::SpareMenu,
+            Act::Plugin if self.app.plugin == Installed::Off => {
+                self.app.allow_effects();
+                return After::Nothing;
+            }
             Act::Plugin => return After::Plugin,
             Act::Lock => {
                 self.app.toggle_lock();
@@ -1357,11 +1327,20 @@ mod tests {
         }
     }
 
+    /// The page once said "installed" while Windows did not run the plug-in.
     #[test]
-    fn a_shared_headset_is_mentioned_with_and_without_the_plug_in_offer() {
-        for offered in [true, false] {
-            assert!(delay_text(Some((23.0, false)), offered).contains("shared"));
-            assert!(!delay_text(Some((23.0, true)), offered).contains("shared"));
+    fn only_a_running_plug_in_is_said_to_do_the_eq() {
+        let mut ui = demo();
+        for (state, label) in
+            [(Installed::No, None), (Installed::Old, Some("Update plug-in")), (Installed::Off, Some("Turn on")), (Installed::Yes, Some("Remove plug-in"))]
+        {
+            ui.app.plugin = state;
+            let (text, button) = ui.plugin();
+            assert!(text.contains("do nothing"), "{state:?}: {text}");
+            assert!(label.is_none() || button == label, "{state:?}: {button:?}");
+            ui.page = Page::Mixer;
+            draw(&mut ui);
+            assert_eq!(ui.hots.iter().any(|h| h.act == Act::ChatMix), state == Installed::Yes, "the mixer says so too");
         }
     }
 
@@ -1490,19 +1469,6 @@ mod tests {
     }
 
     #[test]
-    fn the_advice_about_a_skipping_program_is_never_cut_off() {
-        let mut ui = demo();
-        let mut second_line = |name: &str| {
-            ui.app.direct = vec![name.into()];
-            let (w, _, px) = draw(&mut ui);
-            (900..930).flat_map(|y| px[y * w + 1104..y * w + 1434].to_vec()).collect::<Vec<u32>>()
-        };
-        let short = second_line("vlc");
-        assert!(short.iter().any(|p| *p != CARD));
-        assert!(short == second_line("SomeVeryLongProgramName-Win64-Shipping"), "the advice must not depend on the name");
-    }
-
-    #[test]
     fn the_selected_point_stays_on_top_of_one_it_covers() {
         let mut ui = demo();
         ui.page = Page::Equalizer;
@@ -1559,10 +1525,10 @@ mod tests {
     }
 
     #[test]
-    fn headset_settings_stay_usable_without_a_second_output() {
+    fn headset_settings_stay_usable_without_the_plug_in() {
         let mut ui = demo();
         ui.page = Page::Headset;
-        ui.app.spares.clear();
+        ui.app.plugin = Installed::No;
         draw(&mut ui);
         assert!(ui.hots.iter().any(|h| h.act == Act::Field(0, 0)));
         ui.app.rival = true;
