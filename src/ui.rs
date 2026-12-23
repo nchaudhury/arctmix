@@ -153,6 +153,8 @@ struct Field {
 }
 /// How long a pick is shown while the device says nothing new about it.
 const HOLD: Duration = Duration::from_secs(3);
+/// How long "Default tuning" is pressed until it saves instead of loads.
+const LONG: Duration = Duration::from_millis(700);
 const TIMES: &[&str] = &["Never", "1", "5", "10", "15", "30", "60"];
 /// An empty option list means a 1..=10 slider.
 const FIELDS: [Field; 14] = [
@@ -191,7 +193,9 @@ pub struct Ui {
     pub app: App,
     pub page: Page,
     pub channel: usize,
+    /// The last point used. Its panel shows only while it is `chosen`.
     point: usize,
+    chosen: bool,
     /// Where on a point's dot the mouse took hold of it, so the point does not jump to the cursor.
     grab: (f32, f32),
     gfx: Option<Gfx>,
@@ -199,6 +203,7 @@ pub struct Ui {
     hots: Vec<Hot>,
     hover: Option<Act>,
     held: Option<Hot>,
+    pressed: Instant,
     carry: Option<Carry>,
     edit: Option<Edit>,
     /// The state when the mouse button went down.
@@ -482,12 +487,14 @@ impl Ui {
             page: Page::Mixer,
             channel: 0,
             point: 0,
+            chosen: false,
             grab: (0.0, 0.0),
             gfx: None,
             occluded: false,
             hots: vec![],
             hover: None,
             held: None,
+            pressed: Instant::now(),
             carry: None,
             edit: None,
             before: None,
@@ -620,15 +627,22 @@ impl Ui {
     }
 
     fn segments(&mut self, g: &Gfx, r: D2D_RECT_F, options: &[&str], selected: usize, act: impl Fn(usize) -> Act) {
-        g.fill(r, 8.0, RAISED);
-        let w = (r.right - r.left - 4.0) / options.len() as f32;
+        // the inner corners run parallel to the outer ones: inner radius = outer radius - padding
+        const OUTER: f32 = 10.0;
+        const PAD: f32 = 4.0;
+        g.fill(r, OUTER, RAISED);
+        let room = r.right - r.left - 2.0 * PAD;
+        // "Never" needs more room than the numbers after it
+        let first = if options == TIMES { 52.0 } else { room / options.len() as f32 };
+        let rest = (room - first) / (options.len() - 1) as f32;
         for (i, o) in options.iter().enumerate() {
-            let cell = rect(r.left + 2.0 + w * i as f32, r.top + 2.0, w, r.bottom - r.top - 4.0);
+            let (x, w) = if i == 0 { (0.0, first) } else { (first + rest * (i - 1) as f32, rest) };
+            let cell = rect(r.left + PAD + x, r.top + PAD, w, r.bottom - r.top - 2.0 * PAD);
             let over = self.hot(cell, act(i), Drag::Click);
             if i == selected {
-                g.fill(cell, 6.0, PICKED);
+                g.fill(cell, OUTER - PAD, PICKED);
             } else if over {
-                g.fill(cell, 6.0, HOVER);
+                g.fill(cell, OUTER - PAD, HOVER);
             }
             g.mid(o, &g.small, cell, if i == selected || over { TEXT } else { SECOND });
         }
@@ -899,7 +913,17 @@ impl Ui {
         self.button(g, rect(680.0, 82.0, 72.0, 32.0), "Flat", Act::Flat, false);
         // that one is for the headphones
         if self.channel != MIC {
-            self.button(g, rect(760.0, 82.0, 120.0, 32.0), "Default tuning", Act::Tuned, false);
+            let r = rect(760.0, 82.0, 120.0, 32.0);
+            self.button(g, r, "Default tuning", Act::Tuned, false);
+            // held down, it fills from the left, and the label turns dark where the fill has got to
+            let full = self.hold();
+            if full > 0.0 {
+                let part = D2D_RECT_F { right: r.left + (r.right - r.left) * full, ..r };
+                unsafe { g.rt.PushAxisAlignedClip(&part, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+                g.fill(r, 8.0, ACCENT);
+                g.mid(if full < 1.0 { "Default tuning" } else { "Saved" }, &g.small, r, ON_ACCENT);
+                unsafe { g.rt.PopAxisAlignedClip() };
+            }
         }
         g.right("EQ", &g.small, rect(896.0, 86.0, 32.0, 24.0), SECOND);
         self.switch(g, 936.0, 86.0, Act::EqOn, e.on);
@@ -949,6 +973,7 @@ impl Ui {
             })
         };
         if e.on
+            && self.chosen
             && let Some(b) = e.bands.get(self.point).filter(|b| b.on)
         {
             let _ = g.curve(shape(vec![b.coef()]), Some(MUTED), 1.0);
@@ -960,18 +985,20 @@ impl Ui {
             let (x, y) = dot_at(&e.bands[i]);
             self.hot(rect(x - 12.0, y - 12.0, 24.0, 24.0), Act::Point(i), Drag::Graph)
         });
-        // what the mouse or keyboard is on, at the side of the graph away from it, or it would hide points
+        // what the mouse or keyboard is on, at the side of the graph away from it, or it would hide points; else under the buttons
         let on = [self.held.map(|h| h.act), self.hover, self.focus].into_iter().flatten().find_map(|a| match a {
             Act::Point(i) => e.bands.get(i).map(|b| (i, b)),
             _ => None,
         });
-        let about = on.map(|(i, b)| {
+        let point = on.map(|(i, b)| {
             let gain = if b.kind.has_gain() { format!("{}   ", db(b.gain)) } else { String::new() };
             let keys = if self.focus == Some(Act::Point(i)) { "Arrows move it, Enter for more" } else { "Wheel: Q   Double-click: 0 dB" };
             format!("{}   {}   {gain}Q {:.2}      {keys}", i + 1, hz(b.freq), b.q)
         });
+        let tuned = [self.hover, self.focus].contains(&Some(Act::Tuned));
+        let about = tuned.then(|| "Click to load it, hold to save this EQ as the default".to_string()).or(point);
         if let Some(s) = self.note.map(|n| n.0.to_string()).or(about) {
-            let left = on.is_none_or(|(_, b)| dot_at(b).0 > (GRAPH.left + GRAPH.right) / 2.0);
+            let left = on.is_some_and(|(_, b)| dot_at(b).0 > (GRAPH.left + GRAPH.right) / 2.0);
             let r = rect(if left { GRAPH.left + 8.0 } else { GRAPH.right - 408.0 }, GRAPH.top + 8.0, 400.0, 28.0);
             g.fill(r, 8.0, RAISED);
             g.mid(&s, &g.small, r, TEXT);
@@ -980,7 +1007,7 @@ impl Ui {
         for i in (0..10).filter(|i| *i != self.point).chain([self.point]) {
             let b = e.bands[i];
             let (x, y) = dot_at(&b);
-            let me = i == self.point;
+            let me = self.chosen && i == self.point;
             let (r, c) = (if me || over[i] { 11.0 } else { 9.0 }, hue(b.freq));
             if me {
                 g.dot(x, y, r + 3.5, TEXT);
@@ -998,20 +1025,8 @@ impl Ui {
             }
         }
 
-        // the selected point
-        let b = e.bands[self.point];
-        g.fill(rect(24.0, 480.0, 952.0, 72.0), 14.0, CARD);
-        g.left(&format!("Point {}", self.point + 1), &g.title, rect(44.0, 480.0, 72.0, 72.0), TEXT);
-        self.switch(g, 116.0, 504.0, Act::PointOn, b.on);
-        self.button(g, rect(172.0, 500.0, 96.0, 32.0), kind_name(b.kind), Act::PointKind, false);
-        let gain = if b.kind.has_gain() { db(b.gain) } else { "\u{2013}".into() };
-        for (i, (act, name, val, from)) in
-            [(Act::Freq, "Frequency", hz(b.freq), 0.0), (Act::Gain, "Gain", gain, 0.5), (Act::Q, "Q", format!("{:.2}", b.q), 0.0)].into_iter().enumerate()
-        {
-            self.labelled(g, 300.0 + i as f32 * 228.0, 484.0, 200.0, act, name, &val, from);
-        }
         // the whole channel
-        g.fill(rect(24.0, 568.0, 952.0, 72.0), 14.0, CARD);
+        g.fill(rect(24.0, 480.0, 952.0, 72.0), 14.0, CARD);
         let level = if e.level == 0.0 { "Off".into() } else { format!("{:.0}%", e.level * 100.0) };
         for (i, (act, name, val, from)) in [
             (Act::Tone(0), "Bass", db(e.tone[0]), 0.5),
@@ -1023,7 +1038,22 @@ impl Ui {
         .into_iter()
         .enumerate()
         {
-            self.labelled(g, 44.0 + i as f32 * 188.0, 572.0, 160.0, act, name, &val, from);
+            self.labelled(g, 44.0 + i as f32 * 188.0, 484.0, 160.0, act, name, &val, from);
+        }
+        // the selected point, at the bottom so that nothing moves when it comes and goes
+        if !self.chosen {
+            return;
+        }
+        let b = e.bands[self.point];
+        g.fill(rect(24.0, 568.0, 952.0, 72.0), 14.0, CARD);
+        g.left(&format!("Point {}", self.point + 1), &g.title, rect(44.0, 568.0, 72.0, 72.0), TEXT);
+        self.switch(g, 116.0, 592.0, Act::PointOn, b.on);
+        self.button(g, rect(172.0, 588.0, 96.0, 32.0), kind_name(b.kind), Act::PointKind, false);
+        let gain = if b.kind.has_gain() { db(b.gain) } else { "\u{2013}".into() };
+        for (i, (act, name, val, from)) in
+            [(Act::Freq, "Frequency", hz(b.freq), 0.0), (Act::Gain, "Gain", gain, 0.5), (Act::Q, "Q", format!("{:.2}", b.q), 0.0)].into_iter().enumerate()
+        {
+            self.labelled(g, 300.0 + i as f32 * 228.0, 572.0, 200.0, act, name, &val, from);
         }
     }
 
@@ -1314,6 +1344,7 @@ impl Ui {
         }
         (self.page, self.channel, self.point) = s.view;
         self.focus = None;
+        self.note = None; // it may tell of what was just taken back
         if again { &mut self.undo } else { &mut self.redo }.push(Step { act: None, ..s });
     }
     /// A change that does not come from the window. In the middle of a drag it must not become part of the drag's step.
@@ -1357,6 +1388,29 @@ impl Ui {
             }
             Err(why) => self.tell(why),
         }
+    }
+
+    /// Makes the channel's EQ what "Default tuning" loads, or brings the app's own tuning back.
+    pub fn set_default(&mut self, own: bool) {
+        let from = self.snap();
+        self.app.cfg.tuned[self.channel] = own.then(|| Eq { on: true, level: 0.0, ..self.eq().clone() });
+        self.record(from, None);
+        self.tell(if own { "Saved as this channel's default tuning" } else { "Default tuning is the app's own again" });
+    }
+    /// How far "Default tuning" has been held towards saving, 0..1. A normal click is over before it starts.
+    fn hold(&self) -> f32 {
+        let on = self.held.is_some_and(|h| h.act == Act::Tuned) && self.hover == Some(Act::Tuned);
+        let ms = |d: Duration| d.as_secs_f32() * 1000.0;
+        if on { ((ms(self.pressed.elapsed()) - 150.0) / (ms(LONG) - 150.0)).clamp(0.0, 1.0) } else { 0.0 }
+    }
+    /// Saves the default once its button is full. True while the button has to be redrawn.
+    pub fn holding(&mut self) -> bool {
+        let full = self.hold();
+        // without `before` this press has saved already, and letting go does nothing more
+        if full >= 1.0 && self.before.take().is_some() {
+            self.set_default(true);
+        }
+        full > 0.0
     }
 
     fn pick(&mut self, i: usize, v: u8) {
@@ -1447,7 +1501,12 @@ impl Ui {
             }
             // a preamp below zero belongs to the curve it came with
             Act::Flat => *e = Eq { boost: e.boost.max(0.0), level: e.level, ..Eq::flat() },
-            Act::Tuned => *e = Eq { boost: e.boost.max(0.0), level: e.level, ..Eq::tuned(if ch == 2 { 3.0 } else { 2.0 }) },
+            Act::Tuned => {
+                *e = match &self.app.cfg.tuned[ch] {
+                    Some(own) => Eq { level: e.level, ..own.clone() },
+                    None => Eq { boost: e.boost.max(0.0), level: e.level, ..Eq::factory(ch) },
+                }
+            }
             _ => return After::Nothing,
         }
         self.app.apply();
@@ -1491,9 +1550,10 @@ impl Ui {
         self.before = Some(self.snap());
         if let Act::Point(i) = h.act {
             if i == usize::MAX {
-                self.before = None;
+                (self.before, self.chosen) = (None, false);
                 return After::Nothing;
             } // empty graph area
+            self.chosen = true;
             self.point = i; // the point moves only once the mouse does
             let (px, py) = dot_at(&self.app.cfg.eq[self.channel].bands[i]);
             self.grab = (x - px, y - py);
@@ -1513,7 +1573,7 @@ impl Ui {
         if let Act::App(i) = h.act {
             self.carry = self.app.apps.get(i).map(|a| Carry { app: a.name.clone(), from: (x, y), at: None });
         }
-        self.held = Some(h);
+        (self.held, self.hover, self.pressed) = (Some(h), Some(h.act), Instant::now());
         After::Nothing
     }
     /// Returns true when the window should repaint.
@@ -1534,6 +1594,7 @@ impl Ui {
         std::mem::replace(&mut self.hover, over) != over
     }
     pub fn up(&mut self, x: f32, y: f32) -> After {
+        self.holding(); // it may have filled up since the last redraw
         let r = self.release(x, y);
         self.cancel();
         r
@@ -1551,6 +1612,7 @@ impl Ui {
             Some(Hot { r, act: Act::App(_), .. }) if inside(&r, x, y) => {
                 carry.and_then(|c| self.app.apps.iter().position(|a| a.name == c.app)).map_or(After::Nothing, After::AppMenu)
             }
+            Some(Hot { act: Act::Tuned, .. }) if self.before.is_none() => After::Nothing, // held until it saved
             Some(h) if h.drag == Drag::Click && inside(&h.r, x, y) => self.click(h.act),
             _ => After::Nothing,
         }
@@ -1641,6 +1703,12 @@ impl Ui {
     fn press(&mut self, key: u16, shift: bool) -> After {
         const TAB: u16 = 9;
         if key == 0x1b {
+            if self.held.is_none()
+                && std::mem::take(&mut self.chosen)
+                && matches!(self.focus, Some(Act::PointOn | Act::PointKind | Act::Freq | Act::Gain | Act::Q))
+            {
+                self.focus = Some(Act::Point(self.point)); // its panel is gone
+            }
             self.cancel();
             return After::Nothing;
         }
@@ -1683,7 +1751,7 @@ impl Ui {
             0x20 | 0x0d if h.drag == Drag::Click => return self.click(h.act),
             // Tab would walk on through the other points and select them
             0x20 | 0x0d if h.drag == Drag::Graph => {
-                self.focus = Some(Act::PointOn);
+                (self.focus, self.chosen) = (Some(Act::PointOn), true);
                 return After::Nothing;
             }
             0x0d => {
@@ -1756,7 +1824,9 @@ mod tests {
         app.apps = [("eldenring", 0), ("Discord", 1), ("Spotify", 2), ("brave", 2), ("vlc", 2), ("firefox", 2)]
             .map(|(n, c)| Row { name: n.into(), channel: c })
             .to_vec();
-        Ui::new(app)
+        let mut ui = Ui::new(app);
+        ui.chosen = true;
+        ui
     }
 
     /// Draws one page off screen at 1.5x and returns 0x00RRGGBB pixels.
@@ -1801,6 +1871,18 @@ mod tests {
     }
 
     /// Set ARCTMIX_SHOTS to a folder to keep the pictures (used for the README).
+    fn keep(w: usize, h: usize, px: &[u32], name: &str) {
+        if let Some(dir) = std::env::var_os("ARCTMIX_SHOTS") {
+            let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+            out.extend(px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            std::fs::write(std::path::Path::new(&dir).join(format!("{}.ppm", name.to_lowercase())), out).unwrap();
+        }
+    }
+    fn draw_shot(ui: &mut Ui, name: &str) {
+        let (w, h, px) = draw(ui);
+        keep(w, h, &px, name);
+    }
+
     #[test]
     fn every_page_draws_and_keeps_its_controls_inside_the_window() {
         let mut ui = demo();
@@ -1817,11 +1899,7 @@ mod tests {
                     assert!(a.act == b.act || apart || (sits_on_graph(a) && sits_on_graph(b)), "{name}: {:?} overlaps {:?}", a.act, b.act);
                 }
             }
-            if let Some(dir) = std::env::var_os("ARCTMIX_SHOTS") {
-                let mut out = format!("P6 {w} {h} 255\n").into_bytes();
-                out.extend(px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
-                std::fs::write(std::path::Path::new(&dir).join(format!("{}.ppm", name.to_lowercase())), out).unwrap();
-            }
+            keep(w, h, &px, name);
         }
     }
 
@@ -2374,6 +2452,72 @@ mod tests {
         ui.undo(false);
         ui.undo(false);
         assert_eq!(ui.app.cfg, start);
+    }
+
+    #[test]
+    fn a_points_panel_shows_only_while_one_is_chosen() {
+        let mut ui = Ui::new(App::demo());
+        ui.page = Page::Equalizer;
+        let panel = |ui: &mut Ui| {
+            draw(ui);
+            [Act::PointOn, Act::Freq, Act::Q].map(|a| ui.hots.iter().any(|h| h.act == a))
+        };
+        assert_eq!(panel(&mut ui), [false; 3], "none at the start");
+        let b = ui.eq().bands[3];
+        let (x, y) = (graph_x(b.freq), graph_y(b.gain));
+        ui.wheel(x, y, 1.0);
+        assert_eq!(panel(&mut ui), [false; 3], "only a click opens it");
+        ui.down(x, y);
+        ui.up(x, y);
+        assert_eq!((panel(&mut ui), ui.point), ([true; 3], 3));
+        let before = ui.app.cfg.clone();
+        ui.down(GRAPH.left + 3.0, GRAPH.bottom - 3.0);
+        ui.up(GRAPH.left + 3.0, GRAPH.bottom - 3.0);
+        assert_eq!((panel(&mut ui), ui.app.cfg == before), ([false; 3], true), "an empty spot closes it");
+        // the keyboard: Enter opens, Escape closes and stays on the point
+        ui.focus = Some(Act::Point(5));
+        ui.key(0x0d, false);
+        assert_eq!((panel(&mut ui), ui.focus, ui.point), ([true; 3], Some(Act::PointOn), 5));
+        ui.key(0x1b, false);
+        assert_eq!((panel(&mut ui), ui.focus), ([false; 3], Some(Act::Point(5))));
+    }
+
+    #[test]
+    fn holding_default_tuning_saves_it_and_a_click_loads_it() {
+        let mut ui = demo();
+        ui.page = Page::Equalizer;
+        ui.load(preset::BUILT_IN[0].1);
+        ui.app.cfg.eq[0].level = 0.4;
+        let mine = ui.eq().clone();
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Tuned).unwrap().r;
+        let (x, y) = (r.left + 5.0, r.top + 5.0);
+        let hold = |ui: &mut Ui| ui.pressed = Instant::now().checked_sub(LONG).unwrap();
+        ui.down(x, y);
+        assert!(!ui.holding(), "a click shows no fill");
+        ui.pressed = Instant::now().checked_sub(LONG / 2).unwrap();
+        assert!(ui.holding() && ui.hold() < 1.0 && ui.app.cfg.tuned[0].is_none(), "filling, not saved yet");
+        draw_shot(&mut ui, "hold");
+        ui.moved(x, y + 100.0);
+        hold(&mut ui);
+        assert!(!ui.holding() && ui.app.cfg.tuned[0].is_none(), "not after sliding off");
+        ui.moved(x, y);
+        let steps = ui.undo.len();
+        assert!(ui.holding() && ui.holding() && ui.undo.len() == steps + 1, "once per press");
+        draw_shot(&mut ui, "saved");
+        ui.up(x, y);
+        assert_eq!((ui.eq(), ui.app.cfg.tuned[1].is_none()), (&mine, true), "letting go changes nothing, nor do other channels");
+
+        click_on(&mut ui, Act::Flat, Drag::Click);
+        ui.app.cfg.eq[0].level = 0.7;
+        click_on(&mut ui, Act::Tuned, Drag::Click);
+        assert_eq!(ui.eq(), &Eq { level: 0.7, ..mine.clone() }, "with its preamp, but smart volume stays");
+        ui.set_default(false);
+        click_on(&mut ui, Act::Tuned, Drag::Click);
+        assert_eq!(ui.eq().bands, Eq::factory(0).bands);
+        ui.undo(false);
+        ui.undo(false);
+        assert!(ui.app.cfg.tuned[0].is_some(), "undo brings a replaced default back");
     }
 
     #[test]
