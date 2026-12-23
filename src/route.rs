@@ -135,41 +135,46 @@ pub fn volume(device: &str) -> Result<IAudioEndpointVolume> {
     unsafe { enumerator()?.GetDevice(&HSTRING::from(device))?.Activate(CLSCTX_ALL, None) }
 }
 
-/// Listens to a microphone for its level only. Windows shows the microphone as in use while this exists.
+/// Listens to a microphone, or to what an output plays. Windows shows a microphone as in use while this exists.
 pub struct Listen {
     client: IAudioClient,
     capture: IAudioCaptureClient,
-    samples: usize,
+    pub channels: usize,
+    pub rate: f32,
 }
 impl Listen {
-    pub fn new(device: &str) -> Result<Self> {
+    pub fn new(device: &str, output: bool) -> Result<Self> {
         unsafe {
             let client: IAudioClient = enumerator()?.GetDevice(&HSTRING::from(device))?.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?; // always 32-bit float in shared mode
-            let samples = (*format).nChannels as usize;
-            let r = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, format, None);
+            let (channels, rate) = ((*format).nChannels as usize, (*format).nSamplesPerSec as f32);
+            let r = client.Initialize(AUDCLNT_SHAREMODE_SHARED, if output { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 }, 2_000_000, 0, format, None);
             CoTaskMemFree(Some(format as _));
             r?;
             let capture = client.GetService()?;
             client.Start()?;
-            Ok(Self { client, capture, samples })
+            Ok(Self { client, capture, channels, rate })
         }
     }
     /// Highest level since the last call, 0..1. Fails when the microphone has gone.
     pub fn peak(&self) -> Result<f32> {
         let mut peak = 0f32;
+        self.read(|heard| peak = heard.iter().fold(peak, |m, x| m.max(x.abs())))?;
+        Ok(peak.min(1.0))
+    }
+    /// Hands over everything but silence since the last call, with the channels interleaved.
+    pub fn read(&self, mut f: impl FnMut(&[f32])) -> Result<()> {
         unsafe {
             while self.capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
                 self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 && frames > 0 {
-                    let heard = std::slice::from_raw_parts(data as *const f32, frames as usize * self.samples);
-                    peak = heard.iter().fold(peak, |m, x| m.max(x.abs()));
+                    f(std::slice::from_raw_parts(data as *const f32, frames as usize * self.channels));
                 }
                 self.capture.ReleaseBuffer(frames)?;
             }
         }
-        Ok(peak.min(1.0))
+        Ok(())
     }
 }
 impl Drop for Listen {

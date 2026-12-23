@@ -213,6 +213,33 @@ impl Config {
         self.volume = self.volume.map(|x| x.min(self.master));
     }
 
+    /// Repeats the change from one state to another. What that change did not touch, or what volume keys, the dial or
+    /// the tray have moved since, stays: undo must never make the sound suddenly loud.
+    pub fn redo(&mut self, from: &Self, to: &Self) {
+        fn one<T: PartialEq + Clone>(now: &mut T, from: &T, to: &T) {
+            if from != to && now == from {
+                *now = to.clone();
+            }
+        }
+        // locking again would pull a master that was moved since up to 100%
+        let moved = to.lock_volume && self.master != from.master;
+        for c in 0..CHANNELS {
+            one(&mut self.eq[c], &from.eq[c], &to.eq[c]);
+            one(&mut self.volume[c], &from.volume[c], &to.volume[c]);
+            one(&mut self.mute[c], &from.mute[c], &to.mute[c]);
+        }
+        one(&mut self.master, &from.master, &to.master);
+        one(&mut self.routes, &from.routes, &to.routes);
+        one(&mut self.flat_when_off, &from.flat_when_off, &to.flat_when_off);
+        one(&mut self.chatmix, &from.chatmix, &to.chatmix);
+        if !moved {
+            one(&mut self.lock_volume, &from.lock_volume, &to.lock_volume);
+        }
+        one(&mut self.close_rival, &from.close_rival, &to.close_rival);
+        // the lock may have been set from the tray since
+        self.set_master(if self.lock_volume { 1.0 } else { self.master });
+    }
+
     /// What the audio thread needs for one channel. `flat` skips the EQ but not the level controls.
     pub fn params(&self, ch: usize, flat: bool, muted: bool) -> Params {
         let e = &self.eq[ch];
