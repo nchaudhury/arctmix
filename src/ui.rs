@@ -1,7 +1,7 @@
 //! The window: immediate mode on Direct2D. Every paint also records the clickable areas, so
 //! hit-testing, keyboard focus and drawing can never disagree.
 use crate::app::App;
-use crate::config::{Config, Eq, NAMES, Q_MIN};
+use crate::config::{Config, EQS, Eq, MIC, NAMES, Q_MIN};
 use crate::dsp::{Band, Coef, Kind, tone_bands, total_db};
 use crate::hid::{Power, Set, State};
 use crate::preset;
@@ -82,6 +82,7 @@ pub enum Act {
     ReplaceRival,
     Autostart,
     AutoUpdate,
+    MicEq,
     /// Close this version and start the new one.
     Restart,
 }
@@ -189,7 +190,7 @@ struct Gfx {
 pub struct Ui {
     pub app: App,
     pub page: Page,
-    channel: usize,
+    pub channel: usize,
     point: usize,
     /// Where on a point's dot the mouse took hold of it, so the point does not jump to the cursor.
     grab: (f32, f32),
@@ -469,6 +470,8 @@ pub enum After {
     Presets,
     /// Install or remove the plug-in, with admin rights.
     Plugin,
+    /// Put the equalizer into the microphone or take it out, with admin rights.
+    MicEq,
     Restart,
 }
 
@@ -697,6 +700,19 @@ impl Ui {
         }
     }
 
+    /// What the microphone's equalizer is doing, and whether its switch works.
+    fn mic_eq(&self) -> (&'static str, bool) {
+        let a = &self.app;
+        match a.plugin {
+            _ if a.installing => ("Windows asks for admin rights, and sound stops briefly", false),
+            _ if a.mic_id().is_none() => ("Waiting for the headset's microphone", false),
+            _ if a.mic_eq => ("Every program that uses the headset's microphone hears your voice with the EQ of the Mic tab", true),
+            Installed::Yes if a.mic_failed => ("It could not be turned on, so the microphone is as it was", true),
+            Installed::Yes => ("Shapes your voice for all programs. Windows asks for admin rights, and sound stops briefly", true),
+            _ => ("Needs the audio plug-in", false),
+        }
+    }
+
     /// Explains why sound or controls are not ours yet. Returns true if it drew.
     fn notice(&mut self, g: &Gfx, y: f32) -> bool {
         let (text, button) = if self.app.rival {
@@ -866,11 +882,24 @@ impl Ui {
     }
 
     fn equalizer(&mut self, g: &Gfx) {
-        self.segments(g, rect(24.0, 80.0, 360.0, 36.0), &NAMES, self.channel, Act::Channel);
+        self.segments(g, rect(24.0, 80.0, 440.0, 36.0), &EQS, self.channel, Act::Channel);
+        if self.channel == MIC && !self.app.mic_eq {
+            let (text, works) = self.mic_eq();
+            g.fill(rect(24.0, 136.0, 952.0, 112.0), 14.0, CARD);
+            g.left("Microphone EQ is off", &g.title, rect(44.0, 160.0, 700.0, 24.0), TEXT);
+            g.left(text, &g.small, rect(44.0, 192.0, 720.0, 20.0), MUTED);
+            if works {
+                self.button(g, rect(816.0, 176.0, 140.0, 32.0), "Turn on", Act::MicEq, true);
+            }
+            return;
+        }
         let e = self.app.cfg.eq[self.channel].clone();
         self.button(g, rect(576.0, 82.0, 96.0, 32.0), "Presets", Act::Presets, false);
         self.button(g, rect(680.0, 82.0, 72.0, 32.0), "Flat", Act::Flat, false);
-        self.button(g, rect(760.0, 82.0, 120.0, 32.0), "Default tuning", Act::Tuned, false);
+        // that one is for the headphones
+        if self.channel != MIC {
+            self.button(g, rect(760.0, 82.0, 120.0, 32.0), "Default tuning", Act::Tuned, false);
+        }
         g.right("EQ", &g.small, rect(896.0, 86.0, 32.0, 24.0), SECOND);
         self.switch(g, 936.0, 86.0, Act::EqOn, e.on);
 
@@ -1054,6 +1083,7 @@ impl Ui {
 
     fn settings(&mut self, g: &Gfx) {
         let (state, button) = self.plugin();
+        let (mic, mic_works) = self.mic_eq();
         let update = match &self.app.update {
             Update::Current => "Looks on GitHub once a day. A new version replaces this one and runs from the next start on".into(),
             Update::Ready(v) => format!("Version {v} is in place and runs from the next start on"),
@@ -1062,6 +1092,7 @@ impl Ui {
         };
         let rows = [
             (Act::Plugin, "Audio plug-in", state, false),
+            (Act::MicEq, "Microphone EQ", mic, self.app.mic_eq),
             (Act::Autostart, "Start with Windows", "Opens in the tray when you sign in", self.app.autostart),
             (
                 Act::Lock,
@@ -1078,14 +1109,14 @@ impl Ui {
             (Act::ReplaceRival, "Close other headset software at startup", "Such software would overwrite the headset's settings", self.app.cfg.close_rival),
             (Act::AutoUpdate, "Update automatically", &update, self.app.cfg.auto_update),
         ];
-        g.fill(rect(24.0, 80.0, 952.0, 408.0), 14.0, CARD);
+        g.fill(rect(24.0, 80.0, 952.0, 476.0), 14.0, CARD);
         for (i, (act, title, help, on)) in rows.into_iter().enumerate() {
             let y = 80.0 + i as f32 * 68.0;
             g.left(title, &g.title, rect(44.0, y + 10.0, 700.0, 24.0), TEXT);
             g.left(help, &g.small, rect(44.0, y + 36.0, 800.0, 20.0), MUTED);
-            if act != Act::Plugin {
+            if act != Act::Plugin && (act != Act::MicEq || mic_works) {
                 self.switch(g, 916.0, y + 22.0, act, on);
-            } else if let Some(label) = button {
+            } else if let Some(label) = button.filter(|_| act == Act::Plugin) {
                 self.button(g, rect(816.0, y + 18.0, 140.0, 32.0), label, act, false);
             }
             if act == Act::AutoUpdate && matches!(self.app.update, Update::Ready(_)) {
@@ -1095,8 +1126,8 @@ impl Ui {
                 g.line(at(44.0, y), at(956.0, y), LINE);
             }
         }
-        g.left(&format!("Arct*Mix {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 494.0, 100.0, 20.0), MUTED);
-        self.notice(g, 520.0);
+        g.left(&format!("Arct*Mix {}", env!("CARGO_PKG_VERSION")), &g.small, rect(24.0, 562.0, 100.0, 20.0), MUTED);
+        self.notice(g, 592.0);
     }
 
     // ---- values ----
@@ -1404,6 +1435,7 @@ impl Ui {
                 self.app.toggle_updates();
                 return After::Nothing;
             }
+            Act::MicEq => return After::MicEq,
             Act::Restart => return After::Restart,
             Act::EqOn => e.on ^= true,
             Act::PointOn => e.bands[pt].on ^= true,
@@ -1818,6 +1850,31 @@ mod tests {
             assert_eq!(ui.hots.iter().any(|h| h.act == Act::Restart), state == Update::Ready(v()), "{state:?}");
         }
         assert!(matches!(ui.click(Act::Restart), After::Restart));
+    }
+
+    #[test]
+    fn the_microphones_equalizer_waits_to_be_turned_on() {
+        let mut ui = demo();
+        ui.page = Page::Equalizer;
+        ui.channel = MIC;
+        let has = |ui: &mut Ui, act| {
+            draw(ui);
+            ui.hots.iter().any(|h| h.act == act)
+        };
+        assert!(has(&mut ui, Act::MicEq) && !has(&mut ui, Act::Freq));
+        assert!(matches!(ui.click(Act::MicEq), After::MicEq));
+        ui.app.plugin = Installed::No;
+        assert!(!has(&mut ui, Act::MicEq), "the plug-in comes first");
+        ui.app.plugin = Installed::Yes;
+        ui.app.mic_eq = true;
+        assert!(has(&mut ui, Act::Freq) && !has(&mut ui, Act::MicEq) && !has(&mut ui, Act::Tuned));
+        let others = ui.app.cfg.eq[..MIC].to_vec();
+        type_in(&mut ui, Act::Tone(1), "3");
+        assert_eq!((ui.app.cfg.eq[MIC].tone[1], &ui.app.cfg.eq[..MIC]), (3.0, &others[..]));
+        ui.undo(false);
+        assert_eq!(ui.app.cfg.eq[MIC], Eq::flat());
+        ui.page = Page::Settings;
+        assert!(has(&mut ui, Act::MicEq));
     }
 
     /// The page once said "installed" while Windows did not run the plug-in.

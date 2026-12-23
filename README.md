@@ -16,6 +16,7 @@ One portable exe of about 1 MB, written in Rust. No kernel driver, no account, *
 - **Master as a ceiling**: turning it down takes louder channels down with it; turning it up leaves them where they are
 - **Lock volume at 100%**: sets the master and all channels to 100%, and volume keys and other programs cannot change it
 - **10-point parametric EQ** per channel, plus bass, voice, treble, preamp and smart volume. While the plug-in runs and sound plays, the live spectrum moves behind the curve. It shows the whole mix after the EQ, not just the channel you are editing
+- **Microphone EQ**, off until you turn it on: the same 10 points for your voice, in every program that uses the headset's microphone. It works after Windows' own noise removal and echo cancelling, which stay on
 - **EQ presets**: save, name and load your own, or start from the four [AutoEq](https://github.com/jaakkopasanen/AutoEq) curves for this headset. Presets are plain text files in `%APPDATA%\arctmix\presets`
 - **Copy and paste an EQ** with Ctrl+C and Ctrl+V on the Equalizer page: to another channel, to a friend, or from AutoEq and Equalizer APO (parametric filters, up to 10, with a Q)
 - **Type any value**: click the number next to a slider, or move to the slider with Tab and type
@@ -29,7 +30,7 @@ One portable exe of about 1 MB, written in Rust. No kernel driver, no account, *
 
 - Windows 10 version 2004 or later, 64-bit
 - An Arctis Nova Pro Wireless base station (USB ID `1038:12E0` or `1038:12E5`)
-- Admin rights once, to install the audio plug-in
+- Admin rights to install the audio plug-in, and to turn the microphone EQ on or off
 
 SteelSeries GG is not needed and can be uninstalled. If it is installed, it must not run at the same time.
 
@@ -55,6 +56,7 @@ When the app closes, or crashes, your sound plays on without the EQ. No other ou
 - Stream output levels, live microphone preview, and the streamer mode of Sonar
 - Screen reader support. Every control works from the keyboard: Tab, arrows, Space
 - Separate Windows devices per channel, as Sonar has. Those need a kernel driver, which Microsoft signs only for registered organisations. Routing by program does the same job without one
+- Programs that ask Windows for the unprocessed microphone skip the microphone EQ
 - Programs that use the headset exclusively or ask Windows for unprocessed sound skip the mixer and EQ. Protected (DRM) sound is untested
 
 ## How it works
@@ -63,7 +65,7 @@ The app installs an audio plug-in (`apo/`) on the headset's own output. Windows'
 
 ### Why it asks for admin rights
 
-Only installing, updating and removing the plug-in need them; the app itself runs without. Windows' audio engine loads the plug-in, so it has to be in `Program Files`, where ordinary programs cannot swap it, and be registered for the whole PC. The installer then restarts Windows' sound services. It also turns on *Audio enhancements* for the headset, because Windows runs no plug-in without it. It changes no Windows protection setting, and *Remove plug-in* puts everything back. [The full list of changes](https://github.com/nchaudhury/arctmix/wiki/Audio-plug-in-and-latency) is in the wiki.
+Only installing, updating and removing the plug-in need them, and turning the microphone EQ on or off; the app itself runs without. Windows' audio engine loads the plug-in, so it has to be in `Program Files`, where ordinary programs cannot swap it, and be registered for the whole PC. The installer then restarts Windows' sound services. It also turns on *Audio enhancements* for the headset, because Windows runs no plug-in without it. Windows drops its own voice effects from a microphone that gets another effect, so the microphone EQ registers them again next to itself. The app changes no Windows protection setting, and *Remove plug-in* puts everything back. [The full list of changes](https://github.com/nchaudhury/arctmix/wiki/Audio-plug-in-and-latency) is in the wiki.
 
 ### What it costs in latency
 

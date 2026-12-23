@@ -25,14 +25,16 @@ struct Shared {
 pub struct Plugin {
     shared: Arc<Shared>,
     rate: f64,
+    /// The microphone's; none without one.
+    mic_rate: Option<f64>,
     /// Filters worked out so far: a drag changes one band, and the others need no new design.
-    known: Mutex<Vec<(Band, Coef)>>,
+    known: Mutex<Vec<(Band, f64, Coef)>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Plugin {
     /// Fails when the plug-in is not installed or Windows did not load it.
-    pub fn open(headset: &str, params: &[Params]) -> Result<Self> {
+    pub fn open(headset: &str, mic: Option<&str>, params: &[Params]) -> Result<Self> {
         unsafe {
             let view = View::open()?;
             // an empty stream shows whether Windows runs the plug-in on this output: a slot changes hands
@@ -54,9 +56,11 @@ impl Plugin {
                 return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "Windows does not run the plug-in"));
             }
             let shared = Arc::new(Shared { view, routes: Default::default(), quit: false.into() });
-            let mut p = Self { shared: shared.clone(), rate: rate as f64, known: Default::default(), thread: None };
+            let mic_rate = mic.and_then(|m| mix_rate(m).ok());
+            let mut p = Self { shared: shared.clone(), rate: rate as f64, mic_rate: mic_rate.map(f64::from), known: Default::default(), thread: None };
             p.set(params);
             shared.view.rate.store(rate, Relaxed);
+            shared.view.mic_rate.store(mic_rate.unwrap_or(0), Relaxed);
             shared.view.fallback.store(0, Relaxed);
             shared.view.alive.store(GetTickCount64(), Release);
             let device = headset.to_string();
@@ -71,14 +75,17 @@ impl Plugin {
         }
     }
 
+    /// The channels in order, then the microphone.
     pub fn set(&self, params: &[Params]) {
         let mut known = self.known.lock().unwrap();
         let mut used = vec![];
-        for (channel, p) in self.shared.view.channels.iter().zip(params) {
+        for (n, p) in params.iter().enumerate() {
+            let rate = if n == MIC { self.mic_rate.unwrap_or(self.rate) } else { self.rate };
+            let Some(channel) = self.shared.view.channel(n) else { break };
             let mut s = Setting { gain: p.gain, level: p.level, ..Setting::PLAIN };
             for (c, b) in s.coefs.iter_mut().zip(&p.bands) {
-                *c = known.iter().find(|k| k.0 == *b).map_or_else(|| b.coef_at(self.rate), |k| k.1);
-                used.push((*b, *c));
+                *c = known.iter().find(|k| (k.0, k.1) == (*b, rate)).map_or_else(|| b.coef_at(rate), |k| k.2);
+                used.push((*b, rate, *c));
             }
             channel.write(&s);
         }
@@ -101,6 +108,17 @@ impl Drop for Plugin {
             let _ = t.join();
         }
         self.shared.view.alive.store(0, Release);
+    }
+}
+
+/// The sample rate Windows runs a device at.
+fn mix_rate(device: &str) -> Result<u32> {
+    unsafe {
+        let c: IAudioClient = crate::route::enumerator()?.GetDevice(&HSTRING::from(device))?.Activate(CLSCTX_ALL, None)?;
+        let format = c.GetMixFormat()?;
+        let rate = (*format).nSamplesPerSec;
+        CoTaskMemFree(Some(format as _));
+        Ok(rate)
     }
 }
 
@@ -382,7 +400,7 @@ mod live {
         cfg.volume[1] = 0.5;
         let params: Vec<_> = (0..CHANNELS).map(|c| cfg.params(c, false, false)).collect();
         let t = Instant::now();
-        let plugin = Plugin::open(&device, &params).unwrap();
+        let plugin = Plugin::open(&device, None, &params).unwrap();
         println!("rate {rate}, plug-in found after {:?}", t.elapsed());
         let play = |which: &str, volume: &str| {
             std::process::Command::new(std::env::current_exe().unwrap())

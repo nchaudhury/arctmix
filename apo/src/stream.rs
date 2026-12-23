@@ -1,11 +1,12 @@
-//! What happens to the sound of one program. Runs on Windows' audio thread: no allocation, no locks, no waiting.
+//! What happens to the sound of one program, or to what one program hears from the microphone. Runs on Windows' audio thread: no allocation, no locks, no waiting.
 use crate::dsp::{Chain, Leveler};
-use crate::link::{FILTERS, Link, NONE, Setting, Stream};
+use crate::link::{FILTERS, Link, MIC, NONE, Setting, Stream};
 use std::sync::atomic::Ordering::Relaxed;
 
 pub struct Sound<'a> {
     link: &'a Link,
     slot: Option<&'a Stream>,
+    mic: bool,
     rate: u32,
     chain: Chain,
     leveler: Leveler,
@@ -18,22 +19,33 @@ pub struct Sound<'a> {
 
 impl<'a> Sound<'a> {
     pub fn new(link: &'a Link, me: u32, rate: u32) -> Self {
+        Self::with(link, rate, false, link.claim(me))
+    }
+    /// Takes no slot: the app looks for the program behind each slot, and would look for this one forever.
+    pub fn mic(link: &'a Link, rate: u32) -> Self {
+        Self::with(link, rate, true, None)
+    }
+    fn with(link: &'a Link, rate: u32, mic: bool, slot: Option<&'a Stream>) -> Self {
         let mut chain = Chain::default();
         chain.set_coefs(Setting::PLAIN.coefs.into_iter()); // allocates here, so it never has to later
         debug_assert_eq!(Setting::PLAIN.coefs.len(), FILTERS);
-        Self { link, slot: link.claim(me), rate, chain, leveler: Leveler::default(), gain: 1.0, want: 1.0, using: None, fresh: true }
+        Self { link, slot, mic, rate, chain, leveler: Leveler::default(), gain: 1.0, want: 1.0, using: None, fresh: true }
     }
 
     fn settings(&mut self, now: u64) {
-        if !self.link.app_lives(now) || self.link.rate.load(Relaxed) != self.rate {
+        if !self.link.app_lives(now) || (if self.mic { &self.link.mic_rate } else { &self.link.rate }).load(Relaxed) != self.rate {
             if self.using.take().is_some() {
                 self.apply(&Setting::PLAIN);
             }
             return;
         }
         let mine = self.slot.map_or(NONE, |s| s.channel.load(Relaxed));
-        let c = if mine == NONE { self.link.fallback.load(Relaxed) } else { mine };
-        let Some(channel) = self.link.channels.get(c as usize) else { return };
+        let c = match mine {
+            _ if self.mic => MIC as u32,
+            NONE => self.link.fallback.load(Relaxed),
+            c => c,
+        };
+        let Some(channel) = self.link.channel(c as usize) else { return };
         let seen = self.using.filter(|u| u.0 == c).map(|u| u.1);
         if let Some((version, s)) = channel.read(seen) {
             self.using = Some((c, version));
@@ -64,8 +76,18 @@ impl<'a> Sound<'a> {
         if let Some(s) = self.slot {
             s.heard(peak);
         }
-        if let Some((c, _)) = self.using {
-            self.link.channels[c as usize].peak.fetch_max(peak.to_bits(), Relaxed); // positive floats order like their bits
+        if let Some(c) = self.using.and_then(|u| self.link.channel(u.0 as usize)) {
+            c.peak.fetch_max(peak.to_bits(), Relaxed); // positive floats order like their bits
+        }
+    }
+    /// The same for sound with one channel, as microphones have in calls.
+    pub fn run_mono(&mut self, samples: &mut [f32], now: u64) {
+        let mut both = [[0f32; 2]; 480];
+        for part in samples.chunks_mut(both.len()) {
+            let both = &mut both[..part.len()];
+            both.iter_mut().zip(&*part).for_each(|(b, x)| *b = [*x; 2]);
+            self.run(both, now);
+            part.iter_mut().zip(both).for_each(|(x, b)| *x = b[0]);
         }
     }
 }
@@ -141,6 +163,31 @@ mod tests {
         l.rate.store(44_100, Relaxed);
         l.alive.store(70_000, Relaxed);
         assert!(level(&mut s, 70_000).abs() < 0.01, "filters for another rate are not used");
+    }
+
+    #[test]
+    fn the_microphone_has_its_own_settings_and_rate() {
+        let l = link();
+        l.alive.store(1000, Relaxed);
+        l.rate.store(96_000, Relaxed);
+        l.channels[0].write(&setting(0.0, 0.0));
+        l.mic.write(&setting(1.0, 6.0));
+        let mut m = Sound::mic(&l, 48_000);
+        assert!(level(&mut m, 1000).abs() < 0.01, "no rate yet, so no filters for it");
+        l.mic_rate.store(48_000, Relaxed);
+        let mut mono: Vec<f32> = (0..24_100).map(|i| (TAU * i as f64 / 48.0).sin() as f32 * 0.1).collect();
+        let mut both: Vec<[f32; 2]> = mono.iter().map(|x| [*x; 2]).collect();
+        mono.chunks_mut(528).for_each(|c| m.run_mono(c, 1000));
+        let mut m = Sound::mic(&l, 48_000);
+        both.chunks_mut(480).for_each(|c| m.run(c, 1000));
+        let top = mono[19_200..].iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!((20.0 * (top as f64 / 0.1).log10() - 6.0).abs() < 0.02, "{top}");
+        assert!((top - peak(&both[19_200..])).abs() < 1e-4, "one channel or two make no difference");
+        assert!(l.streams.iter().all(|s| s.owner.load(Relaxed) == 0), "and it takes no program's slot");
+        let mut m = Sound::mic(&l, 48_000);
+        let x = mono.clone();
+        m.run_mono(&mut mono, 60_000);
+        assert_eq!(x, mono, "untouched without the app");
     }
 
     /// Any program can write to the shared memory.

@@ -166,11 +166,16 @@ fn after(hwnd: HWND, a: After) {
             return;
         }
         After::Presets => preset_menu(hwnd, place),
-        After::Plugin => {
+        After::Plugin | After::MicEq => {
+            let mic = matches!(a, After::MicEq);
             let args = with(|u| {
-                let id = u.app.headset_id()?.to_string();
-                (!std::mem::replace(&mut u.app.installing, true))
-                    .then(|| if u.app.plugin == setup::Installed::Yes { "--plugin-remove".into() } else { format!("--plugin-install {id}") })
+                let args = match (mic, u.app.plugin) {
+                    (true, _) if u.app.mic_eq => "--mic-off".into(),
+                    (true, _) => format!("--mic-on {}", u.app.mic_id()?),
+                    (_, setup::Installed::Yes) => "--plugin-remove".into(),
+                    _ => format!("--plugin-install {}", u.app.headset_id()?),
+                };
+                (!std::mem::replace(&mut u.app.installing, true)).then_some(args)
             });
             if let Some(Some(args)) = args {
                 let window = hwnd.0 as usize;
@@ -178,7 +183,7 @@ fn after(hwnd: HWND, a: After) {
                 std::thread::spawn(move || {
                     // saying no to the question is not a failure
                     let failed = setup::elevated(&args).is_err_and(|e| e.code() != ERROR_CANCELLED.to_hresult());
-                    unsafe { PostMessageW(Some(HWND(window as _)), WM_PLUGIN, WPARAM(failed as usize), LPARAM(0)) }
+                    unsafe { PostMessageW(Some(HWND(window as _)), WM_PLUGIN, WPARAM(failed as usize), LPARAM(mic as isize)) }
                 });
             }
         }
@@ -269,7 +274,9 @@ fn preset_menu(hwnd: HWND, place: Option<POINT>) {
     if !items.is_empty() {
         items.push((0, "", false));
     }
-    items.extend(preset::BUILT_IN.iter().enumerate().map(|(i, (name, t))| (10 + i, *name, current(t))));
+    // those are for headphones
+    let built_in = if with(|u| u.channel) == Some(config::MIC) { &[][..] } else { &preset::BUILT_IN[..] };
+    items.extend(built_in.iter().enumerate().map(|(i, (name, t))| (10 + i, *name, current(t))));
     items.extend([(0, "", false), (1, "Save as\u{2026}", false), (2, "Open presets folder", false), (0, "", false)]);
     items.extend([(3, "Copy EQ as text\tCtrl+C", false), (4, "Paste EQ text\tCtrl+V", false)]);
     match menu(hwnd, &items, place) {
@@ -417,7 +424,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     u.app.read_peaks();
                     let shown = visible(hwnd);
                     u.app.read_mic(u.page == Page::Mixer && shown);
-                    let moved = u.app.read_spectrum(u.page == Page::Equalizer && shown);
+                    let moved = u.app.read_spectrum(u.page == Page::Equalizer && shown, u.channel);
                     match u.page {
                         Page::Mixer => old != (u.app.peaks, u.app.mic_peak),
                         Page::Equalizer => moved,
@@ -456,7 +463,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 volume_keys(hwnd);
             }
             WM_PLUGIN => {
-                with(|u| u.app.plugin_changed(wp.0 != 0));
+                with(|u| u.app.plugin_changed(wp.0 != 0, lp.0 != 0));
                 volume_keys(hwnd);
                 repaint(hwnd);
             }
@@ -507,7 +514,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = KillTimer(Some(hwnd), METERS);
                 with(|u| {
                     u.app.read_mic(false);
-                    u.app.read_spectrum(false);
+                    u.app.read_spectrum(false, u.channel);
                     u.drop_gfx()
                 });
             }
@@ -541,6 +548,8 @@ fn main() -> Result<()> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--plugin-install", output] => return setup::install(output),
         ["--plugin-remove"] => return setup::remove(),
+        ["--mic-on", mic] => return setup::mic_install(mic),
+        ["--mic-off"] => return setup::mic_remove(),
         _ => {}
     }
     unsafe {
