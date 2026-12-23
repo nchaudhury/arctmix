@@ -366,6 +366,9 @@ impl App {
             self.output_try = self.ticks;
             self.output = route::Listen::new(id, true).ok();
         }
+        if !shown {
+            self.spectrum = Spectrum::default(); // or the old picture would flash up when the page opens again
+        }
         let mut rate = None;
         if let Some(l) = &self.output {
             let read = l.read(|heard| {

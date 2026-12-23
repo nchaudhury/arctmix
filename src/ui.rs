@@ -477,7 +477,8 @@ impl Ui {
             Page::Headset => self.headset(&g),
             Page::Settings => self.settings(&g),
         }
-        if let Some(h) = self.focus.and_then(|f| self.hots.iter().find(|h| h.act == f)) {
+        // a number being typed has its own outline
+        if let Some(h) = self.focus.filter(|_| self.edit.is_none()).and_then(|f| self.hots.iter().find(|h| h.act == f)) {
             g.stroke(rect(h.r.left - 2.0, h.r.top - 2.0, h.r.right - h.r.left + 4.0, h.r.bottom - h.r.top + 4.0), 10.0, TEXT, 1.5);
         }
         // a lost target is rebuilt on the next paint
@@ -1092,7 +1093,12 @@ impl Ui {
     // ---- typing a number ----
 
     fn edit(&mut self, act: Act) {
-        if act != Act::Gain || self.app.cfg.eq[self.channel].bands[self.point].kind.has_gain() {
+        let fixed = match act {
+            Act::Gain => !self.app.cfg.eq[self.channel].bands[self.point].kind.has_gain(),
+            Act::Master => self.app.cfg.lock_volume,
+            _ => false,
+        };
+        if !fixed {
             self.edit = Some(Edit { act, text: self.plain(act), fresh: true });
         }
     }
@@ -1115,6 +1121,12 @@ impl Ui {
             self.edit(h.act);
         }
         let Some(e) = &mut self.edit else { return };
+        // as much as its box can show
+        let room = match e.act {
+            Act::FieldSlide(_) => 3,
+            Act::ChatMix => 6,
+            _ => 8,
+        };
         if c != BACKSPACE && c.is_control() {
             return;
         }
@@ -1123,7 +1135,7 @@ impl Ui {
         }
         if c == BACKSPACE {
             e.text.pop();
-        } else if e.text.chars().count() < 8 {
+        } else if e.text.chars().count() < room {
             e.text.push(c);
         }
     }
@@ -1140,19 +1152,24 @@ impl Ui {
             return;
         }
         self.redo.clear();
+        let view = (self.page, self.channel, self.point);
         if let Some(last) = self.undo.last_mut()
             && act.is_some()
             && last.act == act
+            && last.view == view
             && last.at.elapsed() < Duration::from_secs(1)
             && last.to == from
         {
             (last.to, last.at) = (to, Instant::now());
+            if last.from == last.to {
+                self.undo.pop();
+            }
             return;
         }
         if self.undo.len() == 100 {
             self.undo.remove(0);
         }
-        self.undo.push(Step { from, to, view: (self.page, self.channel, self.point), act, at: Instant::now() });
+        self.undo.push(Step { from, to, view, act, at: Instant::now() });
     }
     /// Takes back the last change, or repeats the last one taken back, and shows where it happened.
     pub fn undo(&mut self, again: bool) {
@@ -1162,17 +1179,31 @@ impl Ui {
         let Some(s) = (if again { self.redo.pop() } else { self.undo.pop() }) else { return };
         let (from, to) = if again { (&s.from, &s.to) } else { (&s.to, &s.from) };
         self.app.redo(&from.cfg, &to.cfg);
-        if from.mic != to.mic {
+        // Windows rounds the microphone's volume a little
+        if from.mic != to.mic && (self.app.mic_volume - from.mic).abs() < 0.01 {
             self.app.set_mic_volume(to.mic);
         }
         for i in (0..FIELDS.len()).filter(|i| from.fields[*i] != to.fields[*i]) {
-            self.pick(i, to.fields[i]);
+            if self.field(i) == from.fields[i] {
+                self.pick(i, to.fields[i]);
+            }
         }
         (self.page, self.channel, self.point) = s.view;
         self.focus = None;
         if again { &mut self.undo } else { &mut self.redo }.push(Step { act: None, ..s });
     }
+    /// A change that does not come from the window. In the middle of a drag it must not become part of the drag's step.
+    pub fn outside(&mut self, f: impl FnOnce(&mut App)) {
+        let old = self.app.cfg.clone();
+        f(&mut self.app);
+        if let Some(b) = &mut self.before {
+            b.cfg.redo(&old, &self.app.cfg);
+        }
+    }
     pub fn send_app(&mut self, name: &str, channel: usize) {
+        if self.app.cfg.route(name) == channel {
+            return;
+        }
         let from = self.snap();
         self.app.send_app(name, channel);
         self.record(from, None);
@@ -1288,9 +1319,13 @@ impl Ui {
     }
 
     pub fn down(&mut self, x: f32, y: f32) -> After {
+        let hit = self.find(x, y);
+        if hit.is_some_and(|h| h.drag == Drag::Type && self.edit.as_ref().is_some_and(|e| e.act == h.act)) {
+            return After::Nothing; // a click into the number being typed
+        }
         self.finish();
         self.focus = None;
-        let Some(h) = self.find(x, y) else { return After::Nothing };
+        let Some(h) = hit else { return After::Nothing };
         if h.drag == Drag::Type {
             self.edit(h.act);
             return After::Nothing;
@@ -1810,6 +1845,79 @@ mod tests {
         let quiet = ui.app.cfg.volume;
         ui.undo(false);
         assert_eq!((ui.app.cfg.eq[0].tone[0], ui.app.cfg.master, ui.app.cfg.volume, ui.app.cfg.chatmix), (2.0, 0.4, quiet, 0.5), "no sudden loudness");
+    }
+
+    #[test]
+    fn undo_never_overrides_what_was_changed_outside_since() {
+        let quieter = |ui: &mut Ui, n: u32| (0..n).for_each(|_| ui.outside(|a| a.volume_key(-1)));
+        for again in [false, true] {
+            let mut ui = demo();
+            type_in(&mut ui, Act::Master, "60");
+            if again {
+                ui.undo(false);
+            }
+            quieter(&mut ui, 20);
+            let now = ui.app.cfg.clone();
+            ui.undo(again);
+            assert_eq!(ui.app.cfg, now, "redo: {again}");
+        }
+        let mut ui = demo();
+        type_in(&mut ui, Act::ChatMix, "30");
+        ui.outside(|a| a.cfg.chatmix = -0.8);
+        ui.undo(false);
+        assert_eq!(ui.app.cfg.chatmix, -0.8);
+        // unlocked in the window, then turned down
+        ui.outside(|a| a.toggle_lock());
+        click_on(&mut ui, Act::Lock, Drag::Click);
+        quieter(&mut ui, 45);
+        ui.undo(false);
+        assert!((ui.app.cfg.master - 0.1).abs() < 1e-6 && !ui.app.cfg.lock_volume);
+        // in the middle of a drag
+        ui = demo();
+        ui.page = Page::Equalizer;
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Tone(1)).unwrap().r;
+        ui.down(r.right - 20.0, r.top + 12.0);
+        quieter(&mut ui, 30);
+        ui.up(0.0, 0.0);
+        ui.undo(false);
+        assert_eq!((ui.app.cfg.master, ui.app.cfg.eq[0].tone[1]), (0.4, 0.0));
+        // the base station's own menu
+        ui = demo();
+        ui.page = Page::Headset;
+        click_on(&mut ui, Act::Field(2, 1), Drag::Click);
+        ui.app.head.sidetone = 3;
+        ui.undo(false);
+        assert_eq!(ui.field(2), 3);
+    }
+
+    #[test]
+    fn steps_that_change_nothing_are_not_kept() {
+        let mut ui = demo();
+        ui.send_app("Discord", 1);
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Fader(2)).unwrap().r;
+        let wheel = |ui: &mut Ui, n| ui.wheel(r.left + 5.0, r.top + 5.0, n);
+        wheel(&mut ui, -1.0);
+        wheel(&mut ui, 1.0);
+        assert!(ui.undo.is_empty());
+        ui.page = Page::Equalizer;
+        draw(&mut ui);
+        let r = ui.hots.iter().find(|h| h.act == Act::Tone(0)).unwrap().r;
+        for c in [0, 1] {
+            ui.channel = c;
+            ui.wheel(r.left + 5.0, r.top + 5.0, 1.0);
+        }
+        assert_eq!(ui.undo.len(), 2, "two channels are two steps");
+        click_on(&mut ui, Act::Freq, Drag::Type);
+        ui.typed('1');
+        click_on(&mut ui, Act::Freq, Drag::Type);
+        assert!(ui.edit.as_ref().is_some_and(|e| e.text == "1"), "a click into the field keeps typing");
+        ui.finish();
+        ui.page = Page::Mixer;
+        ui.app.toggle_lock();
+        click_on(&mut ui, Act::Master, Drag::Type);
+        assert!(ui.edit.is_none(), "a locked master takes no number");
     }
 
     #[test]

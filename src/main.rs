@@ -173,7 +173,7 @@ fn tray_menu(hwnd: HWND) {
     match menu(hwnd, &items, None) {
         1 => open(hwnd),
         2 => {
-            with(|u| u.app.toggle_lock());
+            with(|u| u.outside(|a| a.toggle_lock()));
             repaint(hwnd)
         }
         3 => unsafe {
@@ -320,14 +320,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 repaint(hwnd);
             }
             WM_HOTKEY => {
-                with(|u| u.app.volume_key(wp.0 as i32 - 1));
+                with(|u| u.outside(|a| a.volume_key(wp.0 as i32 - 1)));
                 if visible(hwnd) {
                     repaint(hwnd);
                 }
             }
             WM_HEADSET => {
                 if let Some(s) = HEAD.lock().unwrap().take() {
-                    with(|u| u.app.head_changed(s));
+                    with(|u| u.outside(|a| a.head_changed(s)));
                     tray::update(hwnd, &s, false);
                 }
                 if visible(hwnd) {

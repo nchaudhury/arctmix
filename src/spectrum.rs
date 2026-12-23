@@ -48,23 +48,23 @@ fn heights(x: &[f32], rate: f32) -> [f32; COLUMNS] {
     let n = x.len();
     let mut z: Vec<[f32; 2]> = x.iter().enumerate().map(|(i, x)| [x * (0.5 - 0.5 * (2.0 * PI * i as f32 / n as f32).cos()), 0.0]).collect();
     fft(&mut z);
-    // power below each bin's upper edge; a full-scale sine adds up to 1
+    // power below each bin's upper edge; a full-scale sine adds up to 1. In f64, or loud bass would drown quiet treble
     let mut sum = 0.0;
-    let below: Vec<f32> = z[..n / 2]
+    let below: Vec<f64> = z[..n / 2]
         .iter()
         .map(|[re, im]| {
-            sum += (re * re + im * im) * 32.0 / 3.0 / (n * n) as f32;
+            sum += ((re * re + im * im) * 32.0 / 3.0 / (n * n) as f32) as f64;
             sum
         })
         .collect();
     let up_to = |column: f32| {
         let bin = (20.0 * 1000f32.powf(column / (COLUMNS - 1) as f32) * n as f32 / rate - 0.5).clamp(0.0, (n / 2 - 1) as f32);
         let i = (bin as usize).min(n / 2 - 2);
-        below[i] + (below[i + 1] - below[i]) * (bin - i as f32)
+        below[i] + (below[i + 1] - below[i]) * (bin - i as f32) as f64
     };
     std::array::from_fn(|c| {
         let power = up_to(c as f32 + 0.5) - up_to(c as f32 - 0.5);
-        ((10.0 * power.max(1e-12).log10() + 72.0) / 60.0).clamp(0.0, 1.0)
+        ((10.0 * power.max(1e-12).log10() + 72.0) / 60.0).clamp(0.0, 1.0) as f32
     })
 }
 
@@ -94,6 +94,12 @@ fn fft(z: &mut [[f32; 2]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loud_bass_leaves_the_treble_empty() {
+        let tone: Vec<f32> = (0..SIZE).map(|i| (2.0 * PI * 60.0 * i as f32 / 48_000.0).sin()).collect();
+        assert!(heights(&tone, 48_000.0)[70..].iter().all(|h| *h < 0.01));
+    }
 
     #[test]
     fn a_tone_stands_where_the_graph_has_its_frequency() {
