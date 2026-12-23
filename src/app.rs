@@ -3,6 +3,7 @@ use crate::config::{CHANNELS, Config, Params, chatmix_to_dial, dial_to_chatmix};
 use crate::plugin::Plugin;
 use crate::route::{self, Device, Watch};
 use crate::setup::{self, Installed};
+use crate::spectrum::Spectrum;
 use crate::{hid, route::Session};
 use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_SUCCESS};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -37,6 +38,10 @@ pub struct App {
     /// The tick of the last try to listen.
     listen_try: u32,
     pub mic_peak: f32,
+    /// Hears what the headset plays, for the equalizer's graph.
+    output: Option<route::Listen>,
+    output_try: u32,
+    pub spectrum: Spectrum,
     /// Windows' privacy settings keep programs away from microphones.
     pub mic_blocked: bool,
     pub mic_volume: f32,
@@ -83,6 +88,9 @@ impl App {
             listen: None,
             listen_try: u32::MAX,
             mic_peak: 0.0,
+            output: None,
+            output_try: u32::MAX,
+            spectrum: Spectrum::default(),
             mic_blocked: false,
             mic_volume: 1.0,
             mic_muted: false,
@@ -263,6 +271,9 @@ impl App {
 
     pub fn send_app(&mut self, name: &str, channel: usize) {
         self.cfg.set_route(name, channel);
+        self.rerouted();
+    }
+    fn rerouted(&mut self) {
         // the full rebuild below only happens while sound runs
         for a in &mut self.apps {
             a.channel = self.cfg.route(&a.name);
@@ -286,7 +297,7 @@ impl App {
     pub fn reset(&mut self) {
         (self.running, self.headset_id, self.mic, self.ticks) = (None, None, None, 0);
         self.failed = None;
-        (self.mic_id, self.listen, self.mic_peak) = (None, None, 0.0);
+        (self.mic_id, self.listen, self.mic_peak, self.output) = (None, None, 0.0, None);
         self.outputs = vec![];
         if let Some(h) = &self.headset {
             h.reopen();
@@ -332,7 +343,7 @@ impl App {
             && let Some(id) = &self.mic_id
         {
             self.listen_try = self.ticks;
-            let r = route::Listen::new(id);
+            let r = route::Listen::new(id, false);
             self.mic_blocked = r.as_ref().is_err_and(|e| e.code() == E_ACCESSDENIED);
             self.listen = r.ok();
         }
@@ -341,6 +352,31 @@ impl App {
             self.listen = None;
         }
         self.mic_peak = fall(self.mic_peak, now.and_then(|p| p.ok()).unwrap_or(0.0));
+    }
+
+    /// Follows the sound while the equalizer is on screen. Returns whether the picture moved.
+    pub fn read_spectrum(&mut self, shown: bool) -> bool {
+        // listening keeps the output awake, and then neither the headset nor the PC would go to sleep: only while sound plays
+        if !shown || self.peaks == [0.0; CHANNELS] {
+            (self.output, self.output_try) = (None, u32::MAX);
+        } else if self.output.is_none()
+            && self.output_try != self.ticks
+            && let Some(id) = &self.headset_id
+        {
+            self.output_try = self.ticks;
+            self.output = route::Listen::new(id, true).ok();
+        }
+        let mut rate = None;
+        if let Some(l) = &self.output {
+            let read = l.read(|heard| {
+                self.spectrum.hear(heard, l.channels);
+                rate = Some(l.rate);
+            });
+            if read.is_err() {
+                self.output = None;
+            }
+        }
+        self.spectrum.step(rate)
     }
 
     pub fn read_peaks(&mut self) {
@@ -361,6 +397,15 @@ impl App {
             h.set(hid::Set::ChatMix(now));
         }
         self.apply();
+    }
+    /// Repeats a change of the settings, for undo and redo.
+    pub fn redo(&mut self, from: &Config, to: &Config) {
+        let mix = self.cfg.chatmix;
+        self.cfg.redo(from, to);
+        // the base station has to hear of a new ChatMix
+        let mix = std::mem::replace(&mut self.cfg.chatmix, mix);
+        self.set_chatmix(mix);
+        self.rerouted();
     }
     pub fn toggle_mute(&mut self, ch: usize) {
         self.cfg.mute[ch] ^= true;

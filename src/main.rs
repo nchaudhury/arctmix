@@ -13,6 +13,7 @@ mod link;
 mod plugin;
 mod route;
 mod setup;
+mod spectrum;
 mod tray;
 mod ui;
 
@@ -126,7 +127,7 @@ fn after(hwnd: HWND, a: After) {
     };
     let choose_channel = |name: String, at: usize| {
         if let Some(c) = numbered(&config::NAMES.map(String::from), Some(at)) {
-            with(|u| u.app.send_app(&name, c));
+            with(|u| u.send_app(&name, c));
         }
     };
     match a {
@@ -241,9 +242,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 repaint(hwnd);
             }
             WM_KEYDOWN => {
-                if let Some(a) = with(|u| u.key(wp.0 as u16, GetKeyState(VK_SHIFT.0 as i32) < 0)) {
+                let down = |key: VIRTUAL_KEY| GetKeyState(key.0 as i32) < 0;
+                let key = VIRTUAL_KEY(wp.0 as u16);
+                if down(VK_CONTROL) && !down(VK_MENU) && (key == VK_Z || key == VK_Y) {
+                    with(|u| u.undo(key == VK_Y));
+                    repaint(hwnd);
+                } else if let Some(a) = with(|u| u.key(key.0, down(VK_SHIFT))) {
                     after(hwnd, a);
                 }
+            }
+            WM_CHAR => {
+                if let Some(c) = char::from_u32(wp.0 as u32) {
+                    with(|u| u.typed(c));
+                    repaint(hwnd);
+                }
+            }
+            WM_KILLFOCUS => {
+                with(|u| u.finish());
+                repaint(hwnd);
             }
             WM_TIMER if wp.0 == TICK => {
                 let show = visible(hwnd);
@@ -253,11 +269,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 volume_keys(hwnd);
             }
             WM_TIMER if wp.0 == METERS => {
+                // the spectrum needs more pictures to look smooth than the meters do
+                SetTimer(Some(hwnd), METERS, if with(|u| u.page) == Some(Page::Equalizer) { 30 } else { 50 }, None);
                 if with(|u| {
                     let old = (u.app.peaks, u.app.mic_peak);
                     u.app.read_peaks();
-                    u.app.read_mic(u.page == Page::Mixer && visible(hwnd));
-                    u.page == Page::Mixer && old != (u.app.peaks, u.app.mic_peak)
+                    let shown = visible(hwnd);
+                    u.app.read_mic(u.page == Page::Mixer && shown);
+                    let moved = u.app.read_spectrum(u.page == Page::Equalizer && shown);
+                    match u.page {
+                        Page::Mixer => old != (u.app.peaks, u.app.mic_peak),
+                        Page::Equalizer => moved,
+                        _ => false,
+                    }
                 }) == Some(true)
                 {
                     repaint(hwnd);
@@ -336,6 +360,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = KillTimer(Some(hwnd), METERS);
                 with(|u| {
                     u.app.read_mic(false);
+                    u.app.read_spectrum(false);
                     u.drop_gfx()
                 });
             }
