@@ -123,7 +123,8 @@ impl App {
 
     /// Whether the plug-in is doing the EQ and mixing.
     pub fn running(&self) -> bool {
-        self.running.is_some()
+        // the README pictures show the app at work
+        self.running.is_some() || cfg!(test) && std::env::var_os("ARCTMIX_SHOTS").is_some()
     }
     pub fn headset_id(&self) -> Option<&str> {
         self.headset_id.as_deref()
