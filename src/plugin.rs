@@ -2,7 +2,7 @@
 //! Windows does not tell a plug-in whose sound it gets. But the level Windows shows for a program is the highest peak
 //! among the last ten blocks that left the plug-in, to the last bit (measured on build 26300). So a level that turns
 //! up in the history of one stream gives the program away.
-use crate::audio::{CHANNELS, Params};
+use crate::config::{CHANNELS, Params};
 use crate::dsp::{Band, Coef};
 use crate::link::*;
 use std::sync::atomic::{AtomicBool, Ordering::*};
