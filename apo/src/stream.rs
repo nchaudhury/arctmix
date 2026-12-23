@@ -45,7 +45,7 @@ impl<'a> Sound<'a> {
             NONE => self.link.fallback.load(Relaxed),
             c => c,
         };
-        let Some(channel) = self.link.channel(c as usize) else { return };
+        let Some(channel) = (if self.mic { Some(&self.link.mic) } else { self.link.channels.get(c as usize) }) else { return };
         let seen = self.using.filter(|u| u.0 == c).map(|u| u.1);
         if let Some((version, s)) = channel.read(seen) {
             self.using = Some((c, version));
@@ -209,8 +209,11 @@ mod tests {
             l.channels[0].write(&b);
             assert!(level(&mut s, 1).abs() < 0.01, "{b:?}");
         }
-        l.streams[0].channel.store(99, Relaxed);
-        assert!(level(&mut s, 1).abs() < 0.01);
+        l.mic.write(&setting(1.0, 6.0));
+        for none in [MIC as u32, 99] {
+            l.streams[0].channel.store(none, Relaxed);
+            assert!(level(&mut s, 1).abs() < 0.01);
+        }
     }
 
     #[test]

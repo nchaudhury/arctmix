@@ -212,9 +212,9 @@ impl Chain {
                     *x = y as f32;
                 }
             }
-            // let silence decay to true zero instead of slow denormals
+            // let silence decay to true zero instead of slow denormals, and forget a broken sample instead of keeping it forever
             for z in state.iter_mut().flatten() {
-                if z.abs() < 1e-20 {
+                if !(1e-20..1e20).contains(&z.abs()) {
                     *z = 0.0;
                 }
             }
@@ -241,6 +241,9 @@ impl Leveler {
             let p = chunk.iter().map(|f| f[0] * f[0] + f[1] * f[1]).sum::<f32>() / (2 * chunk.len()) as f32;
             // 20 ms up, 400 ms down
             self.power += (p - self.power) * if p > self.power { 0.05 } else { 0.0025 };
+            if !self.power.is_finite() {
+                self.power = 0.0;
+            }
             let db = 10.0 * self.power.max(1e-12).log10();
             // leave near silence alone, or it would pull up hiss
             let want = if db < -60.0 { 0.0 } else { ((-23.0 - db) * 0.8 * self.amount).clamp(-18.0, 12.0) };
@@ -286,6 +289,25 @@ mod tests {
         assert!((high.db(47_000.0) + 4.0).abs() < 0.05 && high.db(20.0).abs() < 0.01);
         assert!(Band::new(Kind::Notch, 1000.0, 0.0, 1.0).coef().db(1000.0) < -100.0);
         assert!((Band::new(Kind::LowPass, 1000.0, 0.0, 0.7071).coef().db(1000.0) + 3.01).abs() < 0.01);
+    }
+
+    #[test]
+    fn sound_recovers_from_a_broken_sample() {
+        let play = |broken: Option<f32>| {
+            let (mut chain, mut leveler) = (Chain::default(), Leveler { amount: 1.0, ..Default::default() });
+            chain.set(user_eq().into_iter());
+            let mut x: Vec<[f32; 2]> = (0..480_000).map(|i| [(i as f32 * 0.05).sin() * 0.01; 2]).collect();
+            x[1000][0] = broken.unwrap_or(x[1000][0]);
+            for c in x.chunks_mut(480) {
+                chain.run(c);
+                leveler.run(c, 48);
+            }
+            x[479_000]
+        };
+        let good = play(None);
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert!(play(Some(bad)).iter().zip(good).all(|(x, y)| (x - y).abs() < 1e-3), "{bad}");
+        }
     }
 
     /// Peak of the user's EQ at a 96 kHz design rate; an independent Python model gives 4.38 dB at 7162 Hz.

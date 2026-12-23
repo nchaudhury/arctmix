@@ -706,10 +706,11 @@ impl Ui {
         match a.plugin {
             _ if a.installing => ("Windows asks for admin rights, and sound stops briefly", false),
             _ if a.mic_id().is_none() => ("Waiting for the headset's microphone", false),
+            _ if a.mic_failed => ("That did not work, so nothing has changed. Try again", a.mic_eq || a.plugin == Installed::Yes),
+            _ if a.mic_eq && !a.running() => ("On, but the audio plug-in is not running, so your voice is unchanged", true),
             _ if a.mic_eq => ("Every program that uses the headset's microphone hears your voice with the EQ of the Mic tab", true),
-            Installed::Yes if a.mic_failed => ("It could not be turned on, so the microphone is as it was", true),
             Installed::Yes => ("Shapes your voice for all programs. Windows asks for admin rights, and sound stops briefly", true),
-            _ => ("Needs the audio plug-in", false),
+            _ => ("Needs the audio plug-in, which is not working yet", false),
         }
     }
 
@@ -886,7 +887,7 @@ impl Ui {
         if self.channel == MIC && !self.app.mic_eq {
             let (text, works) = self.mic_eq();
             g.fill(rect(24.0, 136.0, 952.0, 112.0), 14.0, CARD);
-            g.left("Microphone EQ is off", &g.title, rect(44.0, 160.0, 700.0, 24.0), TEXT);
+            g.left("Microphone EQ", &g.title, rect(44.0, 160.0, 700.0, 24.0), TEXT);
             g.left(text, &g.small, rect(44.0, 192.0, 720.0, 20.0), MUTED);
             if works {
                 self.button(g, rect(816.0, 176.0, 140.0, 32.0), "Turn on", Act::MicEq, true);

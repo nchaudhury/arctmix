@@ -1,6 +1,6 @@
 //! Ties the parts together: owns the settings, the plug-in and the headset, and keeps them in step.
 use crate::config::{CHANNELS, Config, MIC, Params, chatmix_to_dial, dial_to_chatmix};
-use crate::plugin::Plugin;
+use crate::plugin::{Plugin, mix_rate};
 use crate::route::{self, Device, Watch};
 use crate::setup::{self, Installed};
 use crate::spectrum::Spectrum;
@@ -171,14 +171,25 @@ impl App {
         let before = self.shown();
         if self.ticks % 4 == 1 {
             self.rival = !route::rival_processes(&route::processes()).is_empty();
-            if self.headset_id.is_none() {
+            // right after the sound services start, the microphone can turn up later than the output
+            if self.headset_id.is_none() || self.mic_id.is_none() {
                 self.attach();
+                if self.mic_id.is_some() {
+                    self.running = None; // starts again below, now with the microphone
+                }
             }
             let was = std::mem::replace(&mut self.plugin, self.headset_id.as_ref().map_or(Installed::No, |h| setup::installed(h)));
             if self.plugin != was {
                 self.failed = None;
             }
             self.mic_eq = self.mic_id.as_ref().is_some_and(|m| setup::mic_on(m));
+            // its format can be changed in Windows at any time, and could not be read if it was not ready at the start
+            if self.mic_eq
+                && let (Some(r), Some(Ok(rate))) = (&self.running, self.mic_id.as_ref().map(|m| mix_rate(m)))
+                && !r.plugin.mic_fits(rate)
+            {
+                self.running = None;
+            }
         }
         // removed, switched off, or a Windows update put its own effect back; and never play alongside the other software
         if self.plugin != Installed::Yes || self.rival {

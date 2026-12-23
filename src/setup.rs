@@ -26,7 +26,8 @@ const RENDER: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio
 const CAPTURE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
 /// What the outputs had before, one key per output.
 const BACKUP: &str = r"SOFTWARE\ArctMix\Before";
-const BACKUP_MIC: &str = r"SOFTWARE\ArctMix\BeforeMic";
+/// Not below the key above: version 0.5.0 deletes that one whole and knows nothing of microphones.
+const BACKUP_MIC: &str = r"SOFTWARE\ArctMixMic";
 /// The effect that gets each program's sound, and the kinds of sound it is for.
 const EFFECT: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
 const MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
@@ -39,6 +40,8 @@ const MODE_DEFAULT: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
 /// Windows' "Audio enhancements" switch for the output: 1 is off, and then no plug-in runs there.
 const DISABLED: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
 
+/// Next to a microphone's saved values: the voice effect we copied to it.
+const VOICE: &str = "voice";
 /// The values the installer changes on an output, and on a microphone.
 const OURS: [&str; 3] = [EFFECT, MODES, DISABLED];
 const OURS_MIC: [&str; 5] = [EFFECT, MODES, DISABLED, SHARED_EFFECT, SHARED_MODES];
@@ -285,27 +288,34 @@ fn put_plugin(id: &str) -> Result<()> {
     }
     Ok(())
 }
-/// Saves what a device has now, unless that is our own entry from an earlier install.
+/// Saves what a device has now, unless that is our own entry from an earlier install. Our entry has to be the first
+/// change after this and the last one `restore` takes back: it marks a device whose saved values still count.
 fn save(to: &str, guid: &str, dev: &Key, id: &str, names: &[&str]) -> Result<()> {
     if dev.get(EFFECT)? != Some(text(id)) {
         let before = Key::create(&format!(r"{to}\{guid}"))?;
-        for name in names {
+        // something else took our place, but the voice effects next to it are still our copy, not the original
+        let copied = has_our_voice(&before, dev)?;
+        for name in names.iter().filter(|n| !copied || ![SHARED_EFFECT, SHARED_MODES].contains(n)) {
             before.put(name, dev.get(name)?.as_ref())?;
         }
     }
     Ok(())
+}
+/// Whether the device's voice effects are the ones we put there, which `before` notes.
+fn has_our_voice(before: &Key, dev: &Key) -> Result<bool> {
+    let ours = before.get(VOICE)?;
+    Ok(ours.is_some() && ours == dev.get(SHARED_EFFECT)?)
 }
 /// Gives every device its saved values back.
 fn restore(from: &str, root: &str, id: &str, names: &[&str]) -> Result<()> {
     for guid in Key::open(from, KEY_READ).map(|k| k.children()).unwrap_or_default() {
         let before = Key::open(&format!(r"{from}\{guid}"), KEY_READ)?;
         // the device may be gone, or have been given another effect since
-        if let Ok(dev) = device(root, &guid)
-            && dev.get(EFFECT)? == Some(text(id))
-        {
-            for name in names {
-                dev.put(name, before.get(name)?.as_ref())?;
-            }
+        let Ok(dev) = device(root, &guid) else { continue };
+        let ours = dev.get(EFFECT)? == Some(text(id));
+        let voice = has_our_voice(&before, &dev)?;
+        for name in names.iter().rev().filter(|n| if [SHARED_EFFECT, SHARED_MODES].contains(n) { ours || voice } else { ours }) {
+            dev.put(name, before.get(name)?.as_ref())?;
         }
     }
     Ok(())
@@ -320,9 +330,9 @@ pub fn install(id: &str) -> Result<()> {
     let r = silent(|| {
         put_plugin(CLSID)?;
         save(BACKUP, guid, &out, CLSID, &OURS)?;
+        out.put(EFFECT, Some(&text(CLSID)))?;
         out.put(MODES, Some(&list(&[MODE_DEFAULT])))?;
-        out.put(DISABLED, Some(&number(0)))?;
-        out.put(EFFECT, Some(&text(CLSID)))
+        out.put(DISABLED, Some(&number(0)))
     });
     if r.is_err() {
         let _ = remove();
@@ -335,7 +345,7 @@ pub fn remove() -> Result<()> {
     silent(|| {
         restore(BACKUP, RENDER, CLSID, &OURS)?;
         restore(BACKUP_MIC, CAPTURE, CLSID_MIC, &OURS_MIC)?;
-        for path in [&class(CLSID), &effect_entry(CLSID), &class(CLSID_MIC), &effect_entry(CLSID_MIC), r"SOFTWARE\ArctMix"] {
+        for path in [&class(CLSID), &effect_entry(CLSID), &class(CLSID_MIC), &effect_entry(CLSID_MIC), r"SOFTWARE\ArctMix", BACKUP_MIC] {
             remove_tree(path)?;
         }
         for file in [folder().join("arctmix_apo.dll"), folder().join("arctmix_apo.new"), path()].into_iter().filter(|f| f.exists()) {
@@ -374,13 +384,16 @@ pub fn mic_install(id: &str) -> Result<()> {
         return Err(bad("this build has no plug-in"));
     }
     let mic = device(CAPTURE, guid)?;
+    // before the sound stops: an unknown kind of voice effect ends this without any change
     let voice = voice_effects(&mic)?;
     let r = silent(|| {
         put_plugin(CLSID_MIC)?;
         // the file is new for the headset's output as well
         Key::create(&effect_entry(CLSID))?.put("MinorVersion", Some(&number(VERSION)))?;
         save(BACKUP_MIC, guid, &mic, CLSID_MIC, &OURS_MIC)?;
+        mic.put(EFFECT, Some(&text(CLSID_MIC)))?;
         if let Some((effect, modes)) = &voice {
+            Key::create(&format!(r"{BACKUP_MIC}\{guid}"))?.put(VOICE, Some(effect))?;
             mic.put(SHARED_MODES, Some(modes))?;
             mic.put(SHARED_EFFECT, Some(effect))?;
         }
@@ -388,7 +401,7 @@ pub fn mic_install(id: &str) -> Result<()> {
         if mic.get(DISABLED)?.is_some() {
             mic.put(DISABLED, Some(&number(0)))?;
         }
-        mic.put(EFFECT, Some(&text(CLSID_MIC)))
+        Ok(())
     });
     if r.is_err() {
         let _ = mic_remove();

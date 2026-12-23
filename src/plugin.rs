@@ -95,6 +95,10 @@ impl Plugin {
     pub fn route(&self, routes: Vec<(u32, usize)>) {
         *self.shared.routes.lock().unwrap() = routes;
     }
+    /// Whether the microphone's filters are made for this rate.
+    pub fn mic_fits(&self, rate: u32) -> bool {
+        self.mic_rate == Some(rate.into())
+    }
     /// Highest level per channel since the last call, 0..1.
     pub fn peaks(&self) -> [f32; CHANNELS] {
         std::array::from_fn(|i| f32::from_bits(self.shared.view.channels[i].peak.swap(0, Relaxed)).clamp(0.0, 1.0))
@@ -112,7 +116,7 @@ impl Drop for Plugin {
 }
 
 /// The sample rate Windows runs a device at.
-fn mix_rate(device: &str) -> Result<u32> {
+pub fn mix_rate(device: &str) -> Result<u32> {
     unsafe {
         let c: IAudioClient = crate::route::enumerator()?.GetDevice(&HSTRING::from(device))?.Activate(CLSCTX_ALL, None)?;
         let format = c.GetMixFormat()?;

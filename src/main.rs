@@ -277,7 +277,10 @@ fn preset_menu(hwnd: HWND, place: Option<POINT>) {
     // those are for headphones
     let built_in = if with(|u| u.channel) == Some(config::MIC) { &[][..] } else { &preset::BUILT_IN[..] };
     items.extend(built_in.iter().enumerate().map(|(i, (name, t))| (10 + i, *name, current(t))));
-    items.extend([(0, "", false), (1, "Save as\u{2026}", false), (2, "Open presets folder", false), (0, "", false)]);
+    if items.last().is_some_and(|i| i.0 != 0) {
+        items.push((0, "", false));
+    }
+    items.extend([(1, "Save as\u{2026}", false), (2, "Open presets folder", false), (0, "", false)]);
     items.extend([(3, "Copy EQ as text\tCtrl+C", false), (4, "Paste EQ text\tCtrl+V", false)]);
     match menu(hwnd, &items, place) {
         0 => {}
@@ -386,7 +389,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     with(|u| u.undo(key == VK_Y));
                     repaint(hwnd);
                 } else if down(VK_CONTROL) && !down(VK_MENU) && (key == VK_C || key == VK_V) {
-                    if with(|u| u.page) == Some(Page::Equalizer) {
+                    // the microphone's equalizer is not on screen while it is off
+                    if with(|u| u.page == Page::Equalizer && (u.channel != config::MIC || u.app.mic_eq)) == Some(true) {
                         if key == VK_C {
                             copy_eq(hwnd)
                         } else {
