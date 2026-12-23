@@ -23,6 +23,7 @@ One portable exe of about 1 MB, written in Rust. No kernel driver, no account, *
 - **Headset settings**: noise cancelling and transparency, sidetone, gain, microphone level, mute light, auto power-off, wireless mode, output, screen and Bluetooth options. The ANC status at the top right of every page is a button too: it switches between off, transparency and on
 - **Tray icon** that shows the headset battery percentage, with quick noise cancelling controls. Click it to open the window, and again to hide it
 - Starts with Windows, and reconnects after sleep
+- **Updates itself** from GitHub, unless you turn that off in Settings
 
 ## What you need
 
@@ -41,7 +42,9 @@ SteelSeries GG is not needed and can be uninstalled. If it is installed, it must
 
 The exe is not code-signed, so Windows SmartScreen may warn you the first time. Each release lists a SHA-256 checksum. Releases after v0.3.0 also have a build attestation, which you can check with `gh attestation verify arctmix.exe --repo nchaudhury/arctmix`.
 
-Settings live in `%APPDATA%\arctmix\config.txt`. To remove the app, first press **Remove plug-in** in Settings, because deleting the exe leaves it in Windows. Then turn off **Start with Windows**, quit from the tray, and delete the exe and that folder.
+Since version 0.5.0 the app looks for a new release on GitHub at startup and once a day. That is the app's only internet access, and it sends nothing about you or your PC beyond what any download does. A new version is checked against its SHA-256 checksum and takes the place of the exe. It runs from the next start on, or at once with **Restart now** in Settings. The previous version stays next to it as `arctmix.old.exe`. To go back, turn off **Update automatically**, quit, and give the old file its name back. The rare release that changes the audio plug-in asks you to press **Update plug-in**, with admin rights.
+
+Settings live in `%APPDATA%\arctmix\config.txt`. To remove the app, first press **Remove plug-in** in Settings, because deleting the exe leaves it in Windows. Then turn off **Start with Windows**, quit from the tray, and delete the exe, `arctmix.old.exe` if there is one, and that folder.
 
 When the app closes, or crashes, your sound plays on without the EQ. No other output on the PC is used or changed.
 

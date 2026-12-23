@@ -12,6 +12,9 @@ use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSin
 use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
+/// Raise this with every change to what the plug-in does (apo/, link.rs or dsp.rs), or nobody gets the change: users are
+/// asked to update theirs only when this differs. A rebuild alone gives other bytes, which must not switch off the EQ.
+const VERSION: u32 = 0;
 /// Empty in a build made without the plug-in.
 static DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/plugin.dll"));
 const CLSID: &str = "{6F1D2C0A-5B1E-4A7E-9C55-2F1F8A7D3E01}";
@@ -136,18 +139,16 @@ pub fn installed(id: &str) -> Installed {
     if read(EFFECT).is_none_or(|v| v != text(CLSID)) {
         return Installed::No;
     }
-    static SAME: std::sync::Mutex<Option<(std::time::SystemTime, bool)>> = std::sync::Mutex::new(None);
-    let dll = folder().join("arctmix_apo.dll");
-    let Ok(time) = std::fs::metadata(&dll).and_then(|m| m.modified()) else { return Installed::No };
-    let mut same = SAME.lock().unwrap();
-    // asked every two seconds: read the file only when it has changed
-    if same.is_none_or(|s| s.0 != time) {
-        *same = Some((time, !available() || std::fs::read(&dll).is_ok_and(|d| d == DLL)));
+    if !folder().join("arctmix_apo.dll").exists() {
+        return Installed::No;
     }
-    match same.is_some_and(|s| s.1) {
-        false => Installed::Old,
-        true if read(DISABLED) == Some(number(1)) => Installed::Off,
-        true => Installed::Yes,
+    let version = Key::open(&effect_entry(), KEY_QUERY_VALUE).and_then(|k| k.get("MinorVersion")).ok().flatten();
+    if available() && version != Some(number(VERSION)) {
+        Installed::Old
+    } else if read(DISABLED) == Some(number(1)) {
+        Installed::Off
+    } else {
+        Installed::Yes
     }
 }
 
@@ -237,7 +238,7 @@ pub fn install(id: &str) -> Result<()> {
             k.put(name, Some(&text(v)))?;
         }
         let one = ["MajorVersion", "MinInputConnections", "MaxInputConnections", "MinOutputConnections", "MaxOutputConnections", "NumAPOInterfaces"];
-        for (name, n) in one.map(|n| (n, 1)).into_iter().chain([("MinorVersion", 0), ("Flags", 15), ("MaxInstances", u32::MAX)]) {
+        for (name, n) in one.map(|n| (n, 1)).into_iter().chain([("MinorVersion", VERSION), ("Flags", 15), ("MaxInstances", u32::MAX)]) {
             k.put(name, Some(&number(n)))?;
         }
         // a second install must not take our own entry for the original

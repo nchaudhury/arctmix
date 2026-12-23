@@ -17,6 +17,7 @@ mod setup;
 mod spectrum;
 mod tray;
 mod ui;
+mod update;
 
 use std::cell::RefCell;
 use std::sync::Mutex;
@@ -37,6 +38,7 @@ const WM_HEADSET: u32 = WM_APP + 1;
 const WM_OPEN: u32 = WM_APP + 2;
 const WM_SOUND: u32 = WM_APP + 3;
 const WM_PLUGIN: u32 = WM_APP + 4;
+const WM_UPDATE: u32 = WM_APP + 5;
 const WM_MOUSELEAVE: u32 = 0x02a3; // lives in a module we need nothing else from
 const TICK: usize = 1;
 const METERS: usize = 2;
@@ -47,6 +49,9 @@ const TITLE: windows::core::PCWSTR = w!("Arct*Mix");
 
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
 static HEAD: Mutex<Option<hid::State>> = Mutex::new(None);
+static UPDATE: Mutex<Option<update::State>> = Mutex::new(None);
+/// Start the exe again once this one has let go of everything.
+static RESTART: AtomicBool = AtomicBool::new(false);
 static WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// None when called re-entrantly, for example from a menu's own message loop while drawing.
@@ -75,6 +80,17 @@ fn volume_keys(hwnd: HWND) {
         }
     }
     CAUGHT.set(caught);
+}
+fn look_for_update(hwnd: HWND) {
+    if with(|u| u.app.update_due()) != Some(true) {
+        return;
+    }
+    let window = hwnd.0 as usize;
+    std::thread::spawn(move || {
+        let state = std::env::current_exe().map_or(update::State::Failed, |exe| update::run(&exe, env!("CARGO_PKG_VERSION")));
+        *UPDATE.lock().unwrap() = Some(state);
+        unsafe { PostMessageW(Some(HWND(window as _)), WM_UPDATE, WPARAM(0), LPARAM(0)) }
+    });
 }
 fn visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
@@ -143,6 +159,11 @@ fn after(hwnd: HWND, a: After) {
             if let Some(i) = numbered(&names, None) {
                 choose_channel(names[i].clone(), c);
             }
+        }
+        After::Restart => {
+            RESTART.store(true, Relaxed);
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return;
         }
         After::Presets => preset_menu(hwnd, place),
         After::Plugin => {
@@ -386,6 +407,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     repaint(hwnd);
                 }
                 volume_keys(hwnd);
+                look_for_update(hwnd);
             }
             WM_TIMER if wp.0 == METERS => {
                 // the spectrum needs more pictures to look smooth than the meters do
@@ -436,6 +458,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_PLUGIN => {
                 with(|u| u.app.plugin_changed(wp.0 != 0));
                 volume_keys(hwnd);
+                repaint(hwnd);
+            }
+            WM_UPDATE => {
+                if let Some(s) = UPDATE.lock().unwrap().take() {
+                    with(|u| u.app.updated(s));
+                }
                 repaint(hwnd);
             }
             WM_HOTKEY => {
@@ -516,7 +544,7 @@ fn main() -> Result<()> {
         _ => {}
     }
     unsafe {
-        let _one = CreateMutexW(None, false, w!(r"Local\arctmix-app"))?;
+        let one = CreateMutexW(None, false, w!(r"Local\arctmix-app"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(h) = FindWindowW(w!("arctmix"), None) {
                 let _ = PostMessageW(Some(h), WM_OPEN, WPARAM(0), LPARAM(0));
@@ -589,6 +617,10 @@ fn main() -> Result<()> {
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
+        }
+        if RESTART.load(Relaxed) {
+            let _ = CloseHandle(one); // or the new one would take this one for running and give up
+            std::process::Command::new(std::env::current_exe()?).spawn()?;
         }
         Ok(())
     }
